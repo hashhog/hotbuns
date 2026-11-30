@@ -79,6 +79,13 @@ export interface PreBaseHeaderGap {
 const PRE_BASE_BACKFILL_TIMEOUT_MS = 60_000;
 
 /**
+ * How long to wait for a peer to respond to a getheaders request before
+ * allowing another getheaders to go out to the same peer.
+ * Mirrors Bitcoin Core's HEADERS_RESPONSE_TIME (net_processing.cpp:100, 2min).
+ */
+const HEADERS_RESPONSE_TIME_MS = 2 * 60 * 1000;
+
+/**
  * Bitcoin Core's MAX_NUM_UNCONNECTING_HEADERS_MSGS (net_processing.cpp).
  *
  * A peer is allowed up to this many successive unconnecting-headers
@@ -134,6 +141,14 @@ export class HeaderSync {
   private headersByHeight: Map<number, HeaderChainEntry>; // height -> entry on best chain
   private peerManager: PeerManager | null;
   private syncingPeers: Set<string>; // peer keys currently syncing
+  /**
+   * Per-peer timestamp (ms) of the last getheaders sent to that peer,
+   * mirroring Bitcoin Core's `Peer::m_last_getheaders_timestamp`
+   * (net_processing.cpp:397, MaybeSendGetHeaders :2823-2835).
+   * Cleared when a valid/connecting or empty headers reply is processed, or on
+   * disconnect.
+   */
+  private lastGetHeadersTimestamp: Map<string, number>;
 
   /** Per-peer anti-DoS sync state machines. */
   private peerSyncStates: Map<string, PeerSyncState>;
@@ -186,6 +201,7 @@ export class HeaderSync {
     this.headersByHeight = new Map();
     this.peerManager = null;
     this.syncingPeers = new Set();
+    this.lastGetHeadersTimestamp = new Map();
     this.peerSyncStates = new Map();
     this.unconnectingHeadersCount = new Map();
     this.syncParams = syncParams ?? DEFAULT_HEADERS_SYNC_PARAMS;
@@ -328,6 +344,7 @@ export class HeaderSync {
     peerManager.onMessage("__disconnect__", (peer) => {
       const peerKey = `${peer.host}:${peer.port}`;
       this.syncingPeers.delete(peerKey);
+      this.lastGetHeadersTimestamp.delete(peerKey);
       this.peerSyncStates.delete(peerKey);
       this.unconnectingHeadersCount.delete(peerKey);
     });
@@ -1943,20 +1960,29 @@ export class HeaderSync {
     const peerBestHeight = peer.versionPayload?.startHeight ?? 0;
 
     // Check if we need more headers from this peer.
-    // When force=true (e.g. we received an inv for an unknown block), skip
-    // this check because the peer's startHeight from the version handshake
-    // is stale — the peer has mined or received new blocks since connecting.
+    // When force=true (e.g. we received an inv for an unknown block, or the
+    // header-drain poll is checking an under-reporting feeder), skip this
+    // check because the peer's startHeight from the version handshake is stale.
     if (!force && !this.needsMoreHeaders(peerBestHeight)) {
       return;
     }
 
-    // Avoid requesting from same peer multiple times.
-    // force=true callers (e.g. block-sync's inv-for-unknown-header path)
-    // explicitly want a fresh request even if one is supposedly already in
-    // flight — the prior request may have silently died, and `syncingPeers`
-    // is best-effort (only cleared on a successful response or on disconnect).
-    if (!force && this.syncingPeers.has(peerKey)) {
+    // Core PeerManagerImpl::MaybeSendGetHeaders (net_processing.cpp:2823-2835):
+    // only allow a new getheaders message to go out if we do not have a recent
+    // one already in flight (within HEADERS_RESPONSE_TIME = 2 min). Every
+    // getheaders path — including force=true callers (the 5s header-drain poll
+    // in blocks.ts, inv-for-unknown-block, follow-up continuations) — goes
+    // through this gate so we never put two getheaders in flight to one peer
+    // and elicit a duplicate reply that breaks PRESYNC/REDOWNLOAD continuity.
+    const now = Date.now();
+    const lastSent = this.lastGetHeadersTimestamp.get(peerKey);
+    if (lastSent !== undefined && now - lastSent <= HEADERS_RESPONSE_TIME_MS) {
       return;
+    }
+    if (!force && this.syncingPeers.has(peerKey)) {
+      // Unanswered past HEADERS_RESPONSE_TIME_MS: release the stale latch so
+      // non-force callers can also retry.
+      this.syncingPeers.delete(peerKey);
     }
 
     this.syncingPeers.add(peerKey);
@@ -1992,7 +2018,7 @@ export class HeaderSync {
 
       this.peerSyncStates.set(peerKey, {
         syncState,
-        startTime: Date.now(),
+        startTime: now,
       });
 
       locator = syncState.getNextHeadersRequestLocator(
@@ -2019,12 +2045,13 @@ export class HeaderSync {
 
     if (!peer.send(msg)) {
       // #74: the getheaders never reached the wire. Release the
-      // syncingPeers latch — leaving it set makes requestHeaders
-      // early-return for this peer forever (the comment above already
-      // documented "the prior request may have silently died"; now it
-      // cannot die silently).
+      // syncingPeers latch and do not arm lastGetHeadersTimestamp — leaving it
+      // set makes requestHeaders early-return for this peer until timeout.
       this.syncingPeers.delete(peerKey);
+      this.lastGetHeadersTimestamp.delete(peerKey);
       console.warn(`headers: getheaders to ${peer.host} dropped — sync latch released`);
+    } else {
+      this.lastGetHeadersTimestamp.set(peerKey, now);
     }
   }
 
@@ -2216,10 +2243,13 @@ export class HeaderSync {
       }
     }
 
-    this.syncingPeers.delete(peerKey);
-
     if (headers.length === 0) {
-      // Peer has no more headers - sync complete with this peer
+      // Peer has no more headers - sync complete with this peer.
+      // Core ProcessHeadersMessage (net_processing.cpp:2964-2978): an empty
+      // headers message cannot be an announcement, so treat it as the response
+      // to our last getheaders request and clear m_last_getheaders_timestamp.
+      this.syncingPeers.delete(peerKey);
+      this.lastGetHeadersTimestamp.delete(peerKey);
       this.cleanupPeerSyncState(peerKey);
       return;
     }
@@ -2241,10 +2271,19 @@ export class HeaderSync {
 
     if (!peerState || peerState.syncState.getState() === HeadersSyncStateEnum.FINAL) {
       const gate = this.checkLowWorkHeaders(peerKey, headers, fullMessage);
-      if (gate === "ignore") return;
+      if (gate === "ignore") {
+        // Core ProcessHeadersMessage (:3041, :3064): headers connected to our
+        // block index, so clear m_last_getheaders_timestamp even though the
+        // short low-work chain is ignored.
+        this.syncingPeers.delete(peerKey);
+        this.lastGetHeadersTimestamp.delete(peerKey);
+        return;
+      }
       if (gate === "unconnecting") {
-        // Core HandleUnconnectingHeaders: store nothing, try to fill the gap.
-        // Not a successful pass, so the unconnecting counter is not reset.
+        // Core HandleUnconnectingHeaders (:2657, :3030-3041): non-connecting
+        // headers cannot be a response to our getheaders, so leave
+        // lastGetHeadersTimestamp intact; requestHeaders sends one only when
+        // none is already in flight.
         this.requestHeaders(peer);
         return;
       }
@@ -2265,6 +2304,13 @@ export class HeaderSync {
         // (Pattern B) — pre-fix this was an unconditional misbehaving call.
         console.warn(`Anti-DoS check failed for peer ${peerKey}`);
         this.cleanupPeerSyncState(peerKey);
+        // Core IsContinuationOfLowWorkHeadersSync (:2688, :3027-3041): only a
+        // valid continuation clears m_last_getheaders_timestamp immediately;
+        // on failure Core clears it only if headers[0] connects to the index.
+        if (this.headerChain.has(headers[0].prevBlock.toString("hex"))) {
+          this.syncingPeers.delete(peerKey);
+          this.lastGetHeadersTimestamp.delete(peerKey);
+        }
         const exceeded = this.noteUnconnectingHeaders(peerKey);
         if (exceeded && peer) {
           console.warn(
@@ -2279,10 +2325,19 @@ export class HeaderSync {
         return;
       }
 
-      // Process any headers that were released by the anti-DoS mechanism
+      // Process any headers that were released by the anti-DoS mechanism.
+      // Keep lastGetHeadersTimestamp set across the async DB writes so a timer
+      // tick (HEADER_DRAIN_POLL_MS) or inv mid-flush cannot send an extra
+      // getheaders before this handler finishes and issues result.requestMore.
       if (result.powValidatedHeaders.length > 0) {
         await this.processHeaders(result.powValidatedHeaders, peer);
       }
+
+      // Core IsContinuationOfLowWorkHeadersSync (net_processing.cpp:2688):
+      // valid continuation — treat the existing getheaders request as
+      // responded to before issuing the next one (if any).
+      this.syncingPeers.delete(peerKey);
+      this.lastGetHeadersTimestamp.delete(peerKey);
 
       // Successful anti-DoS pass — reset the unconnecting counter for
       // this peer (Core's nUnconnectingHeaders = 0 in the success path).
@@ -2299,8 +2354,12 @@ export class HeaderSync {
         this.cleanupPeerSyncState(peerKey);
       }
     } else {
-      // No anti-DoS state - process directly
+      // No anti-DoS state - process directly. Keep lastGetHeadersTimestamp set
+      // across the async DB writes, then clear it (Core ProcessHeadersMessage
+      // net_processing.cpp:3041) before the full-batch follow-up request.
       await this.processHeaders(headers, peer);
+      this.syncingPeers.delete(peerKey);
+      this.lastGetHeadersTimestamp.delete(peerKey);
 
       // Successful direct processing also resets the per-peer counter
       // (mirrors Core's nUnconnectingHeaders = 0 path).
