@@ -374,4 +374,64 @@ describe("R4 gettxoutsetinfo oracle surface performance and resilience", () => {
     expect(blockSync.paused).toBe(0);
     expect(batchesServed).toBeLessThan(20);
   });
+
+  test("retry arriving during an aborted scan's wind-down starts a fresh scan and succeeds", async () => {
+    await putCoins(db, makeTestCoins());
+    const chainState = new ChainStateManager(db, REGTEST);
+    await chainState.load();
+    const mempool = new Mempool(chainState.getUTXOManager(), REGTEST);
+    const blockSync = new FakeBlockSync(chainState.getUTXOManager());
+    const server = new RPCServer({ port: 0, host: "127.0.0.1", noAuth: true }, {
+      chainState,
+      mempool,
+      peerManager: new MockPeerManager() as any,
+      feeEstimator: new FeeEstimator(mempool),
+      headerSync: new MockHeaderSync() as any,
+      db,
+      params: REGTEST,
+      chainstateManager: new ChainstateManager(db, REGTEST),
+      blockSync: blockSync as any,
+    });
+
+    const rawDb = (db as any).db;
+    const origIterator = rawDb.iterator.bind(rawDb);
+    let callIdx = 0;
+    rawDb.iterator = (opts: Record<string, unknown>) => {
+      const idx = ++callIdx;
+      const it = origIterator(opts);
+      if (idx === 1) {
+        const origNextv = it.nextv.bind(it);
+        it.nextv = async (...args: unknown[]) => {
+          await new Promise((r) => setTimeout(r, 80));
+          return origNextv(...args);
+        };
+      }
+      return it;
+    };
+
+    const ac1 = new AbortController();
+    const req1 = new Request("http://127.0.0.1/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "gettxoutsetinfo", params: ["hash_serialized_3"] }),
+      signal: ac1.signal,
+    });
+    const req2 = new Request("http://127.0.0.1/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "gettxoutsetinfo", params: ["hash_serialized_3"] }),
+    });
+
+    const p1 = (server as any).handleRequest(req1);
+    await new Promise((r) => setTimeout(r, 20));
+    ac1.abort();
+    // Immediately issue retry while scan #1 is still winding down
+    const resp2 = await (server as any).handleRequest(req2);
+    const body2 = await resp2.json();
+    await p1;
+
+    expect(body2.error).toBeUndefined();
+    expect(body2.result.txouts).toBe(8);
+    expect(blockSync.paused).toBe(0);
+  });
 });

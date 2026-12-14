@@ -17116,15 +17116,17 @@ export class RPCServer {
 
     const scanKey = `${tip.height}:${tip.hash.toString("hex")}:${hashType}`;
     let entry = this.inFlightTxOutSetScans.get(scanKey);
-    if (!entry) {
+    if (!entry || entry.aborted) {
       const state = {
         promise: null as unknown as Promise<Record<string, unknown>>,
         waiters: 0,
         aborted: false,
       };
       state.promise = (async () => {
-        await this.blockSync?.beginExclusiveChainOp();
+        let acquired = false;
         try {
+          await this.blockSync?.beginExclusiveChainOp();
+          acquired = true;
           if (state.aborted) {
             throw this.rpcError(RPCErrorCodes.MISC_ERROR, "gettxoutsetinfo aborted");
           }
@@ -17197,7 +17199,9 @@ export class RPCServer {
 
           return result;
         } finally {
-          this.blockSync?.endExclusiveChainOp();
+          if (acquired) {
+            this.blockSync?.endExclusiveChainOp();
+          }
           if (this.inFlightTxOutSetScans.get(scanKey) === state) {
             this.inFlightTxOutSetScans.delete(scanKey);
           }
@@ -17215,6 +17219,9 @@ export class RPCServer {
       entry!.waiters--;
       if (entry!.waiters <= 0) {
         entry!.aborted = true;
+        if (this.inFlightTxOutSetScans.get(scanKey) === entry) {
+          this.inFlightTxOutSetScans.delete(scanKey);
+        }
       }
     };
     const onAbort = () => detach();
