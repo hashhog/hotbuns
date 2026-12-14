@@ -478,6 +478,7 @@ interface PeerInFlight {
   stallTimeout: number; // Adaptive timeout
   blocksDelivered: number; // Tracks actual block deliveries for peer quality
   cooldownUntil: number; // Don't assign blocks until this timestamp
+  notFoundUntil?: number; // Don't re-assign even in Pass 3 right after NOTFOUND
 }
 
 /**
@@ -1739,9 +1740,14 @@ export class BlockSync {
                   300000,
                   peerInfo.stallTimeout * 2
                 );
+                const notFoundDeadline = Date.now() + NOTFOUND_COOLDOWN_MS;
                 peerInfo.cooldownUntil = Math.max(
                   peerInfo.cooldownUntil,
-                  Date.now() + NOTFOUND_COOLDOWN_MS
+                  notFoundDeadline
+                );
+                peerInfo.notFoundUntil = Math.max(
+                  peerInfo.notFoundUntil ?? 0,
+                  notFoundDeadline
                 );
               }
               if (pending.height < this.state.nextHeightToRequest) {
@@ -3672,6 +3678,16 @@ export class BlockSync {
       };
 
       const assignNow = Date.now();
+      const anyHealthyAnnouncer =
+        someoneAnnounced &&
+        peerList.some((p) => {
+          if (!announced(p)) return false;
+          const pi = this.peerInFlight.get(`${p.host}:${p.port}`)!;
+          return (
+            pi.stallTimeout < MAX_STALL_TIMEOUT &&
+            pi.cooldownUntil <= assignNow
+          );
+        });
       for (let attempts = 0; attempts < peerList.length; attempts++) {
         const idx = isCritical ? attempts : ((startIdx + attempts) % peerList.length);
         const peer = peerList[idx % peerList.length];
@@ -3703,10 +3719,11 @@ export class BlockSync {
         if (!isCritical) peerIndex++;
       }
 
-      if (!assigned && someoneAnnounced) {
-        // Pass 2: all announcing peers were unavailable (cooldown / stalling /
-        // full). Prefer any healthy non-cooldown peer over re-assigning to a
-        // stalled announcer.
+      if (!assigned && someoneAnnounced && !anyHealthyAnnouncer) {
+        // Pass 2: no healthy announcing peer exists (every announcer is
+        // stalling or in cooldown). Prefer any healthy non-cooldown peer over
+        // re-assigning to a stalled announcer. Never bypass announced(peer)
+        // when a healthy announcer is merely busy at MAX_IN_FLIGHT_PER_PEER.
         for (let attempts = 0; attempts < peerList.length; attempts++) {
           const idx = isCritical ? attempts : ((startIdx + attempts) % peerList.length);
           const peer = peerList[idx % peerList.length];
@@ -3722,14 +3739,19 @@ export class BlockSync {
         }
       }
 
-      if (!assigned) {
-        // Pass 3: all healthy peers at capacity (or all peers in cooldown /
-        // stalling, e.g. single-peer setup). Fall back to ANY peer with
-        // capacity so downloads never permanently wedge.
+      if (!assigned && !anyHealthyAnnouncer) {
+        // Pass 3: no healthy announcer exists and all healthy peers are in
+        // cooldown / stalling (e.g. single-peer setup). Fall back to ANY peer
+        // with capacity that has not just replied NOTFOUND, so downloads never
+        // permanently wedge and NOTFOUND never causes a synchronous spin loop.
         for (let attempts = 0; attempts < peerList.length; attempts++) {
           const peer = peerList[peerIndex % peerList.length];
           const fbKey = `${peer.host}:${peer.port}`;
           const fbInfo = this.peerInFlight.get(fbKey)!;
+          if ((fbInfo.notFoundUntil ?? 0) > assignNow) {
+            peerIndex++;
+            continue;
+          }
           if (fbInfo.count < MAX_IN_FLIGHT_PER_PEER) {
             assignTo(peer, fbKey, fbInfo);
             peerIndex++;
@@ -3737,10 +3759,11 @@ export class BlockSync {
           }
           peerIndex++;
         }
-        if (!assigned) {
-          // Truly at capacity
-          break;
-        }
+      }
+      if (!assigned) {
+        // Truly at capacity, waiting on busy healthy announcer, or all peers
+        // are in NOTFOUND cooldown.
+        break;
       }
 
       this.state.nextHeightToRequest++;

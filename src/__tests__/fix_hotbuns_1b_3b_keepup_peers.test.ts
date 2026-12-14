@@ -509,6 +509,69 @@ describe("Cell 1b(a): live tip-block stall timeout and reassignment", () => {
     await bs.stop();
   });
 
+  test("1b(a) control: busy healthy announcer at capacity does not spill requests onto a lagging peer", async () => {
+    const blocks = await buildChain(6);
+    // peerA announced height 6 (healthy); peerB only knows height 2.
+    const peerA = createMockSyncPeer("10.0.0.1", 8333, 6);
+    const peerB = createMockSyncPeer("10.0.0.2", 8333, 2);
+    const pm = createMockSyncPeerManager([peerA, peerB]);
+
+    await headerSync.processHeaders(blocks.map((b) => b.header), peerA as any);
+    const bs = new BlockSync(db, REGTEST, headerSync, pm as any);
+    await bs.start();
+
+    // peerA holds MAX_IN_FLIGHT_PER_PEER=4 (heights 1..4). Heights 5..6 must
+    // wait for peerA rather than spilling onto lagging peerB (which only knows 2).
+    const peerBHashes = getdataBlockHashes(peerB);
+    expect(peerBHashes).not.toContain(getBlockHash(blocks[4]!.header).toString("hex"));
+    expect(peerBHashes).not.toContain(getBlockHash(blocks[5]!.header).toString("hex"));
+
+    await bs.stop();
+  });
+
+  test("1b(a): NOTFOUND when all peers are in NOTFOUND cooldown does not spin getdata back to the same peer", async () => {
+    const blocks = await buildChain(3);
+    const peerA = createMockSyncPeer("10.0.0.1", 8333, 3);
+    const peerB = createMockSyncPeer("10.0.0.2", 8333, 3);
+    const pm = createMockSyncPeerManager([peerA, peerB]);
+
+    const bs = new BlockSync(db, REGTEST, headerSync, pm as any);
+    await bs.start();
+
+    await headerSync.processHeaders([blocks[0]!.header, blocks[1]!.header], peerA as any);
+    await bs.handleBlock(peerA as any, blocks[0]!);
+    await bs.handleBlock(peerA as any, blocks[1]!);
+
+    peerA.sentMessages = [];
+    peerB.sentMessages = [];
+
+    const hash3 = getBlockHash(blocks[2]!.header);
+    const hash3Hex = hash3.toString("hex");
+    await headerSync.processHeaders([blocks[2]!.header], peerA as any);
+    expect(bs.getState().pendingBlocks.get(hash3Hex)?.peer).toBe("10.0.0.1:8333");
+
+    // Both peerA and peerB reply NOTFOUND for block 3.
+    pm.emit("notfound", peerA, {
+      type: "notfound",
+      payload: { inventory: [{ type: InvType.MSG_WITNESS_BLOCK, hash: hash3 }] },
+    });
+    expect(bs.getState().pendingBlocks.get(hash3Hex)?.peer).toBe("10.0.0.2:8333");
+    const sendsAfterFirstNotFound = getdataBlockHashes(peerA).length + getdataBlockHashes(peerB).length;
+
+    pm.emit("notfound", peerB, {
+      type: "notfound",
+      payload: { inventory: [{ type: InvType.MSG_WITNESS_BLOCK, hash: hash3 }] },
+    });
+
+    // Neither peer should be synchronously re-requested while both are in NOTFOUND cooldown.
+    expect(bs.getState().pendingBlocks.has(hash3Hex)).toBe(false);
+    expect(getdataBlockHashes(peerA).length + getdataBlockHashes(peerB).length).toBe(
+      sendsAfterFirstNotFound
+    );
+
+    await bs.stop();
+  });
+
   test("1b(a) control: deep IBD blocks still use BASE_STALL_TIMEOUT (120s)", async () => {
     const blocks = await buildChain(12);
     const peerA = createMockSyncPeer("10.0.0.1", 8333, 12);
