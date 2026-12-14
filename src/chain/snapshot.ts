@@ -355,101 +355,21 @@ function txOutSerBytes(
  * changing this!" — the assumeutxo commitment depends on this exact
  * byte layout (see `txOutSerBytes`).
  */
+/** LevelDB iterator read-ahead budget for full UTXO-set scans (default in classic-level is 16 KiB). */
+const UTXO_SCAN_HIGH_WATER_MARK_BYTES = 4 * 1024 * 1024;
+
+/** Entries requested per `iterator.nextv()` batch during full UTXO-set scans. */
+const UTXO_SCAN_BATCH_SIZE = 32768;
+
+/** Scratch buffer size for batching SHA-256 updates in `computeUTXOSetStats`. */
+const UTXO_SCAN_HASH_BUF_BYTES = 256 * 1024;
+
 export async function computeUTXOSetHash(
   db: ChainDB,
   interruptCheck?: () => boolean
 ): Promise<{ hash: Buffer; coinsCount: bigint }> {
-  // Single-SHA256 streaming; finalize once, then hash the digest a second
-  // time to match Core's HashWriter::GetHash (double-SHA256).
-  const hasher = new Bun.CryptoHasher("sha256");
-
-  let coinsCount = 0n;
-
-  const utxoPrefix = Buffer.from([DBPrefix.UTXO]);
-  const iterator = (db as any).db.iterator({
-    gte: utxoPrefix,
-    lt: Buffer.concat([Buffer.from([DBPrefix.UTXO + 1])]),
-  });
-
-  // CRITICAL ORDERING FIX: Core uses `std::map<uint32_t, Coin>`
-  // (kernel/coinstats.cpp:122-128) which iterates vouts in NUMERIC order
-  // for each txid. LevelDB iterates by byte-lex on the
-  // [prefix=0x75][txid 32B][vout uint32_LE] key, so within a txid the
-  // vouts come out in LE-byte order, which differs from numeric order
-  // for any vout >= 256 (e.g. numeric [0,1,256,257] arrives as
-  // [0,1,0,0,0,0,0,1,0,0,0,1,0,0,0,1,1,0,0,0]). On mainnet at h=940k,
-  // 183,859 of 114M txids have at least one vout >= 256 (max 13,106),
-  // and the resulting digest diverges from Core's HASH_SERIALIZED by
-  // exactly the per-txid permutation. Fix: buffer all coins for a txid
-  // group, sort numerically by vout, then ingest.
-  let prevTxid: Buffer | null = null;
-  let group: Array<{
-    vout: number;
-    height: number;
-    coinbase: boolean;
-    amount: bigint;
-    scriptPubKey: Buffer;
-  }> = [];
-
-  const flush = () => {
-    if (!prevTxid || group.length === 0) return;
-    if (group.length > 1) {
-      group.sort((a, b) => a.vout - b.vout);
-    }
-    for (const c of group) {
-      hasher.update(
-        txOutSerBytes(prevTxid, c.vout, c.height, c.coinbase, c.amount, c.scriptPubKey),
-      );
-    }
-    group = [];
-  };
-
-  try {
-    for await (const [key, value] of iterator) {
-      if (interruptCheck?.()) {
-        throw new Error("Interrupted");
-      }
-
-      // Key format: prefix (1 byte) + txid (32 bytes) + vout (4 bytes LE).
-      if (key.length !== 37) continue;
-
-      const txid = key.subarray(1, 33);
-      const vout = key.readUInt32LE(33);
-
-      // Deserialize the UTXO entry stored locally.
-      const reader = new BufferReader(value);
-      const height = reader.readUInt32LE();
-      const coinbase = reader.readUInt8() === 1;
-      const amount = reader.readUInt64LE();
-      const scriptPubKey = reader.readVarBytes();
-
-      if (!prevTxid || !txid.equals(prevTxid)) {
-        flush();
-        // The iterator key buffer may be reused on the next iteration —
-        // copy the txid so the group stays valid until we flush.
-        prevTxid = Buffer.from(txid);
-      }
-      group.push({ vout, height, coinbase, amount, scriptPubKey });
-      coinsCount++;
-    }
-    flush();
-  } finally {
-    await iterator.close();
-  }
-
-  // Core's HashWriter::GetHash() = SHA256(SHA256(stream)). The streaming
-  // hasher above produces the inner SHA256(stream); apply ONE more SHA256
-  // to get the full double-SHA256 — using `hash256()` here would chain
-  // two more SHA256s for a triple-SHA256, which is what previously made
-  // computeUTXOSetHash diverge from `compute-snapshot-hash.py` and Core's
-  // chainparams hash_serialized constants on the full mainnet UTXO set.
-  // Empirically: SHA256(<correct double-SHA256 a888bcbc...>)
-  // = 2075205e71f087f76533a3f108b66e22e2de42cdc8a44f5b1601c7b314c66097,
-  // exactly the wrong digest hotbuns produced before this line was fixed.
-  const inner = Buffer.from(hasher.digest());
-  const hash = sha256Hash(inner);
-
-  return { hash, coinsCount };
+  const stats = await computeUTXOSetStats(db, "hash_serialized_3", interruptCheck);
+  return { hash: stats.hash!, coinsCount: stats.txouts };
 }
 
 /**
@@ -473,77 +393,8 @@ export async function computeUTXOSetMuHash(
   db: ChainDB,
   interruptCheck?: () => boolean
 ): Promise<{ hash: Buffer; coinsCount: bigint }> {
-  const acc = new MuHash3072();
-
-  let coinsCount = 0n;
-
-  const utxoPrefix = Buffer.from([DBPrefix.UTXO]);
-  const iterator = (db as any).db.iterator({
-    gte: utxoPrefix,
-    lt: Buffer.concat([Buffer.from([DBPrefix.UTXO + 1])]),
-  });
-
-  // MuHash is order-invariant by math (multiset hash over a 3072-bit prime
-  // field), so this grouping is not strictly required for digest equality.
-  // We apply it anyway for parity with Core's `gettxoutsetinfo
-  // hash_type=muhash` ingestion order — same per-txid sort as
-  // `computeUTXOSetHash`, since both functions consume the same DB iterator.
-  let prevTxid: Buffer | null = null;
-  let group: Array<{
-    vout: number;
-    height: number;
-    coinbase: boolean;
-    amount: bigint;
-    scriptPubKey: Buffer;
-  }> = [];
-
-  const flush = () => {
-    if (!prevTxid || group.length === 0) return;
-    if (group.length > 1) {
-      group.sort((a, b) => a.vout - b.vout);
-    }
-    for (const c of group) {
-      acc.add(
-        txOutSerBytes(prevTxid, c.vout, c.height, c.coinbase, c.amount, c.scriptPubKey),
-      );
-    }
-    group = [];
-  };
-
-  try {
-    for await (const [key, value] of iterator) {
-      if (interruptCheck?.()) {
-        throw new Error("Interrupted");
-      }
-
-      // Key format: prefix (1 byte) + txid (32 bytes) + vout (4 bytes LE).
-      if (key.length !== 37) continue;
-
-      const txid = key.subarray(1, 33);
-      const vout = key.readUInt32LE(33);
-
-      const reader = new BufferReader(value);
-      const height = reader.readUInt32LE();
-      const coinbase = reader.readUInt8() === 1;
-      const amount = reader.readUInt64LE();
-      const scriptPubKey = reader.readVarBytes();
-
-      if (!prevTxid || !txid.equals(prevTxid)) {
-        flush();
-        prevTxid = Buffer.from(txid);
-      }
-      group.push({ vout, height, coinbase, amount, scriptPubKey });
-      coinsCount++;
-    }
-    flush();
-  } finally {
-    await iterator.close();
-  }
-
-  // SHA256(LE_384(num/den)) -> 32-byte digest.
-  const hash = acc.finalize();
-
-  return { hash, coinsCount };
+  const stats = await computeUTXOSetStats(db, "muhash", interruptCheck);
+  return { hash: stats.hash!, coinsCount: stats.txouts };
 }
 
 /**
@@ -723,92 +574,289 @@ export async function computeUTXOSetStats(
     hashType === "hash_serialized_3" ? new Bun.CryptoHasher("sha256") : null;
   const muhash = hashType === "muhash" ? new MuHash3072() : null;
 
-  let txouts = 0n;
-  let transactions = 0n;
-  let bogosize = 0n;
+  let txouts = 0;
+  let transactions = 0;
+  let bogosize = 0;
   let totalAmount = 0n;
+  // Accumulate 64-bit satoshi amounts in two plain JS numbers per batch to
+  // avoid allocating a BigInt per coin (~166M-186M coins on mainnet). Each
+  // batch is <= 32,768 entries, so batchLo/batchHi stay far below 2^53.
+  let batchAmountLo = 0;
+  let batchAmountHi = 0;
+
+  const flushBatchAmount = () => {
+    if (batchAmountLo !== 0 || batchAmountHi !== 0) {
+      totalAmount += BigInt(batchAmountLo) + (BigInt(batchAmountHi) << 32n);
+      batchAmountLo = 0;
+      batchAmountHi = 0;
+    }
+  };
 
   const utxoPrefix = Buffer.from([DBPrefix.UTXO]);
+  const utxoEnd = Buffer.from([DBPrefix.UTXO + 1]);
   const iterator = (db as any).db.iterator({
     gte: utxoPrefix,
-    lt: Buffer.concat([Buffer.from([DBPrefix.UTXO + 1])]),
+    lt: utxoEnd,
+    fillCache: false,
+    highWaterMarkBytes: UTXO_SCAN_HIGH_WATER_MARK_BYTES,
   });
 
-  let prevTxid: Buffer | null = null;
-  let group: Array<{
+  // Reusable scratch buffers:
+  //  - hashBuf batches TxOutSer bytes into 256 KiB chunks for SHA-256 so we
+  //    avoid 166M native `hasher.update()` calls and 166M BufferWriter allocs.
+  //  - muBuf holds one serialized TxOutSer for MuHash3072.add() (which reads
+  //    synchronously and does not retain the slice).
+  let hashBuf = hasher ? Buffer.allocUnsafe(UTXO_SCAN_HASH_BUF_BYTES) : null;
+  let hashPos = 0;
+  let muBuf = muhash ? Buffer.allocUnsafe(4096) : null;
+
+  const emitCoin = (
+    txid: Buffer,
+    vout: number,
+    height: number,
+    coinbase: boolean,
+    amountLo: number,
+    amountHi: number,
+    spkBuf: Buffer,
+    spkLen: number,
+  ) => {
+    txouts++;
+    batchAmountLo += amountLo;
+    batchAmountHi += amountHi;
+    bogosize += 50 + spkLen;
+
+    if (hashBuf) {
+      const csLen = spkLen < 0xfd ? 1 : spkLen <= 0xffff ? 3 : 5;
+      const needed = 48 + csLen + spkLen;
+      if (hashPos + needed > hashBuf.length) {
+        if (hashPos > 0) {
+          hasher!.update(hashBuf.subarray(0, hashPos));
+          hashPos = 0;
+        }
+        if (needed > hashBuf.length) {
+          hashBuf = Buffer.allocUnsafe(needed);
+        }
+      }
+      txid.copy(hashBuf, hashPos, 0, 32);
+      hashBuf.writeUInt32LE(vout >>> 0, hashPos + 32);
+      hashBuf.writeUInt32LE(((height << 1) + (coinbase ? 1 : 0)) >>> 0, hashPos + 36);
+      hashBuf.writeUInt32LE(amountLo >>> 0, hashPos + 40);
+      hashBuf.writeUInt32LE(amountHi >>> 0, hashPos + 44);
+      let p = hashPos + 48;
+      if (spkLen < 0xfd) {
+        hashBuf[p++] = spkLen;
+      } else if (spkLen <= 0xffff) {
+        hashBuf[p++] = 0xfd;
+        hashBuf.writeUInt16LE(spkLen, p);
+        p += 2;
+      } else {
+        hashBuf[p++] = 0xfe;
+        hashBuf.writeUInt32LE(spkLen, p);
+        p += 4;
+      }
+      if (spkLen > 0) {
+        spkBuf.copy(hashBuf, p, 0, spkLen);
+      }
+      hashPos = p + spkLen;
+    } else if (muBuf) {
+      const csLen = spkLen < 0xfd ? 1 : spkLen <= 0xffff ? 3 : 5;
+      const needed = 48 + csLen + spkLen;
+      if (needed > muBuf.length) {
+        muBuf = Buffer.allocUnsafe(needed);
+      }
+      txid.copy(muBuf, 0, 0, 32);
+      muBuf.writeUInt32LE(vout >>> 0, 32);
+      muBuf.writeUInt32LE(((height << 1) + (coinbase ? 1 : 0)) >>> 0, 36);
+      muBuf.writeUInt32LE(amountLo >>> 0, 40);
+      muBuf.writeUInt32LE(amountHi >>> 0, 44);
+      let p = 48;
+      if (spkLen < 0xfd) {
+        muBuf[p++] = spkLen;
+      } else if (spkLen <= 0xffff) {
+        muBuf[p++] = 0xfd;
+        muBuf.writeUInt16LE(spkLen, p);
+        p += 2;
+      } else {
+        muBuf[p++] = 0xfe;
+        muBuf.writeUInt32LE(spkLen, p);
+        p += 4;
+      }
+      if (spkLen > 0) {
+        spkBuf.copy(muBuf, p, 0, spkLen);
+      }
+      muhash!.add(muBuf.subarray(0, p + spkLen));
+    }
+  };
+
+  // Single-coin-per-txid fast path: ~85% of txids in the UTXO set have only
+  // one unspent output. Buffer that coin in scalars + a reusable script
+  // buffer and only spill into `group` when a second coin shares `prevTxid`.
+  const prevTxid = Buffer.allocUnsafe(32);
+  let prevTxid0 = 0;
+  let hasPrev = false;
+  let pVout = 0;
+  let pHeight = 0;
+  let pCoinbase = false;
+  let pAmountLo = 0;
+  let pAmountHi = 0;
+  let pSpkBuf = Buffer.allocUnsafe(1024);
+  let pSpkLen = 0;
+
+  const group: Array<{
     vout: number;
     height: number;
     coinbase: boolean;
-    amount: bigint;
+    amountLo: number;
+    amountHi: number;
     scriptPubKey: Buffer;
   }> = [];
 
   // Ingest one finished txid group: count it as one transaction, and for each
   // coin (vouts sorted numerically) update stats + feed the chosen hash.
   const flush = () => {
-    if (!prevTxid || group.length === 0) return;
+    if (!hasPrev) return;
     transactions++;
-    if (group.length > 1) {
+    if (group.length === 0) {
+      emitCoin(prevTxid, pVout, pHeight, pCoinbase, pAmountLo, pAmountHi, pSpkBuf, pSpkLen);
+    } else {
       group.sort((a, b) => a.vout - b.vout);
-    }
-    for (const c of group) {
-      txouts++;
-      totalAmount += c.amount;
-      bogosize += getBogoSize(c.scriptPubKey.length);
-      if (hasher || muhash) {
-        const bytes = txOutSerBytes(
+      for (let i = 0; i < group.length; i++) {
+        const c = group[i]!;
+        emitCoin(
           prevTxid,
           c.vout,
           c.height,
           c.coinbase,
-          c.amount,
+          c.amountLo,
+          c.amountHi,
           c.scriptPubKey,
+          c.scriptPubKey.length,
         );
-        if (hasher) hasher.update(bytes);
-        if (muhash) muhash.add(bytes);
       }
+      group.length = 0;
     }
-    group = [];
+  };
+
+  const ingestEntry = (key: Buffer, value: Buffer) => {
+    // Key format: prefix (1) + txid (32) + vout (4 LE).
+    if (key.length !== 37) return;
+
+    const vout = key.readUInt32LE(33);
+    const height = value.readUInt32LE(0);
+    const coinbase = value[4] === 1;
+    const amountLo = value.readUInt32LE(5);
+    const amountHi = value.readUInt32LE(9);
+    const first = value[13]!;
+    let spkLen: number;
+    let spkOff: number;
+    if (first < 0xfd) {
+      spkLen = first;
+      spkOff = 14;
+    } else if (first === 0xfd) {
+      spkLen = value.readUInt16LE(14);
+      spkOff = 16;
+    } else if (first === 0xfe) {
+      spkLen = value.readUInt32LE(14);
+      spkOff = 18;
+    } else {
+      spkLen = Number(value.readBigUInt64LE(14));
+      spkOff = 22;
+    }
+
+    const k0 = key.readUInt32LE(1);
+    if (!hasPrev || k0 !== prevTxid0 || prevTxid.compare(key, 1, 33, 0, 32) !== 0) {
+      flush();
+      key.copy(prevTxid, 0, 1, 33);
+      prevTxid0 = k0;
+      hasPrev = true;
+      pVout = vout;
+      pHeight = height;
+      pCoinbase = coinbase;
+      pAmountLo = amountLo;
+      pAmountHi = amountHi;
+      if (spkLen > pSpkBuf.length) {
+        pSpkBuf = Buffer.allocUnsafe(spkLen);
+      }
+      if (spkLen > 0) {
+        value.copy(pSpkBuf, 0, spkOff, spkOff + spkLen);
+      }
+      pSpkLen = spkLen;
+    } else {
+      if (group.length === 0) {
+        const firstSpk = Buffer.allocUnsafe(pSpkLen);
+        if (pSpkLen > 0) {
+          pSpkBuf.copy(firstSpk, 0, 0, pSpkLen);
+        }
+        group.push({
+          vout: pVout,
+          height: pHeight,
+          coinbase: pCoinbase,
+          amountLo: pAmountLo,
+          amountHi: pAmountHi,
+          scriptPubKey: firstSpk,
+        });
+      }
+      const spk = Buffer.allocUnsafe(spkLen);
+      if (spkLen > 0) {
+        value.copy(spk, 0, spkOff, spkOff + spkLen);
+      }
+      group.push({ vout, height, coinbase, amountLo, amountHi, scriptPubKey: spk });
+    }
   };
 
   try {
-    for await (const [key, value] of iterator) {
-      if (interruptCheck?.()) {
-        throw new Error("Interrupted");
+    if (typeof iterator.nextv === "function") {
+      while (true) {
+        if (interruptCheck?.()) {
+          throw new Error("Interrupted");
+        }
+        const entries: Array<[Buffer, Buffer]> = await iterator.nextv(UTXO_SCAN_BATCH_SIZE);
+        if (entries.length === 0) break;
+        if (interruptCheck?.()) {
+          throw new Error("Interrupted");
+        }
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i]!;
+          ingestEntry(entry[0], entry[1]);
+        }
+        flushBatchAmount();
       }
-      // Key format: prefix (1) + txid (32) + vout (4 LE).
-      if (key.length !== 37) continue;
-
-      const txid = key.subarray(1, 33);
-      const vout = key.readUInt32LE(33);
-
-      const reader = new BufferReader(value);
-      const height = reader.readUInt32LE();
-      const coinbase = reader.readUInt8() === 1;
-      const amount = reader.readUInt64LE();
-      const scriptPubKey = reader.readVarBytes();
-
-      if (!prevTxid || !txid.equals(prevTxid)) {
-        flush();
-        // The iterator key buffer may be reused — copy the txid.
-        prevTxid = Buffer.from(txid);
+    } else {
+      let seen = 0;
+      for await (const [key, value] of iterator) {
+        if (interruptCheck?.()) {
+          throw new Error("Interrupted");
+        }
+        ingestEntry(key, value);
+        if ((++seen & 0x7fff) === 0) {
+          flushBatchAmount();
+        }
       }
-      group.push({ vout, height, coinbase, amount, scriptPubKey });
     }
     flush();
+    flushBatchAmount();
   } finally {
     await iterator.close();
   }
 
   let hash: Buffer | null = null;
   if (hasher) {
+    if (hashPos > 0) {
+      hasher.update(hashBuf!.subarray(0, hashPos));
+    }
     // SHA256(SHA256(stream)) — one more SHA256 over the streamed inner digest.
     hash = sha256Hash(Buffer.from(hasher.digest()));
   } else if (muhash) {
     hash = muhash.finalize();
   }
 
-  return { txouts, transactions, bogosize, totalAmount, hash };
+  return {
+    txouts: BigInt(txouts),
+    transactions: BigInt(transactions),
+    bogosize: BigInt(bogosize),
+    totalAmount,
+    hash,
+  };
 }
 
 /**
