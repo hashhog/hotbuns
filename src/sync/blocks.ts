@@ -343,6 +343,19 @@ const MAX_IN_FLIGHT_PER_PEER = 4;
  *  completing transfer. */
 const BASE_STALL_TIMEOUT = 120000;
 
+/** Stall timeout for live tip blocks (milliseconds).
+ *  At/near the chain tip we are fetching 1-2 newly mined blocks rather than
+ *  draining a deep IBD queue; waiting the 120s-300s IBD timeout on a single
+ *  stalling peer causes >120s tip-follow stalls (DONE Cell 1b(a)). */
+const TIP_BLOCK_STALL_TIMEOUT = 15_000;
+
+/** Distance from bestHeader within which blocks use TIP_BLOCK_STALL_TIMEOUT. */
+const TIP_STALL_WINDOW = 8;
+
+/** Short cooldown (milliseconds) applied after a peer replies NOTFOUND for a
+ *  pending block so requestBlocks() immediately reassigns to another peer. */
+const NOTFOUND_COOLDOWN_MS = 15_000;
+
 /** Maximum timeout after repeated stalls (milliseconds). */
 const MAX_STALL_TIMEOUT = 300000;
 
@@ -465,6 +478,7 @@ interface PeerInFlight {
   stallTimeout: number; // Adaptive timeout
   blocksDelivered: number; // Tracks actual block deliveries for peer quality
   cooldownUntil: number; // Don't assign blocks until this timestamp
+  notFoundUntil?: number; // Don't re-assign even in Pass 3 right after NOTFOUND
 }
 
 /**
@@ -1719,14 +1733,28 @@ export class BlockSync {
               const peerInfo = this.peerInFlight.get(peerKey);
               if (peerInfo) {
                 peerInfo.count = Math.max(0, peerInfo.count - 1);
-                // Penalize peer — it claimed to have blocks but doesn't
+                // Penalize peer — it claimed to have blocks but doesn't.
+                // Put it in a brief cooldown so requestBlocks() reassigns to
+                // another peer immediately instead of re-asking this peer.
                 peerInfo.stallTimeout = Math.min(
                   300000,
                   peerInfo.stallTimeout * 2
                 );
+                const notFoundDeadline = Date.now() + NOTFOUND_COOLDOWN_MS;
+                peerInfo.cooldownUntil = Math.max(
+                  peerInfo.cooldownUntil,
+                  notFoundDeadline
+                );
+                peerInfo.notFoundUntil = Math.max(
+                  peerInfo.notFoundUntil ?? 0,
+                  notFoundDeadline
+                );
               }
               if (pending.height < this.state.nextHeightToRequest) {
-                this.state.nextHeightToRequest = pending.height;
+                this.state.nextHeightToRequest = Math.max(
+                  pending.height,
+                  this.state.nextHeightToProcess
+                );
               }
             }
           }
@@ -1752,6 +1780,14 @@ export class BlockSync {
         const headerEntry = this.headerSync.getHeader(blockHash);
         // Known-invalid block: never fetch it again (Core BLOCK_CACHED_INVALID).
         if (headerEntry?.status === "invalid") return;
+        if (headerEntry) {
+          peer.updateSyncedHeaders?.(headerEntry.height);
+        } else {
+          // Unknown tip header announced via cmpctblock: also ask for headers
+          // so BlockSync's tracked stall/disconnect recovery takes over if the
+          // fallback full-block getdata below is dropped or ignored.
+          this.headerSync.requestHeaders(peer, true);
+        }
         const blockHeight = headerEntry?.height;
         const depth = blockHeight !== undefined ? tipHeight - blockHeight : 0;
 
@@ -1883,7 +1919,7 @@ export class BlockSync {
       // requestBlocks so a surviving / freshly-connected peer can fill the
       // gap immediately rather than waiting for the next 1 s stall tick.
       // This is what closes the `pend=0 dl=1` deadlock above.
-      if (!this.ibdComplete) {
+      if (!this.ibdComplete || cleared > 0) {
         this.requestBlocks();
       }
       if (cleared > 0) {
@@ -2036,12 +2072,25 @@ export class BlockSync {
     // Remove from pending
     this.state.pendingBlocks.delete(hashHex);
     peer.removeBlockInFlight(hashHex);
+    // Clear any raced/duplicate in-flight markers for this block on other peers
+    // (including pending.peer when a second peer delivered the block first).
+    if (this.peerManager) {
+      for (const connectedPeer of this.peerManager.getConnectedPeers()) {
+        connectedPeer.removeBlockInFlight?.(hashHex);
+      }
+    }
     peer.updateSyncedBlocks?.(pending.height);
 
-    // Update peer tracking
+    // Decrement the in-flight count on the peer that actually held the pending
+    // assignment (pending.peer), not an unrelated peer that raced delivery.
+    const assignedPeerInfo = this.peerInFlight.get(pending.peer);
+    if (assignedPeerInfo) {
+      assignedPeerInfo.count = Math.max(0, assignedPeerInfo.count - 1);
+    }
+
+    // Update delivery quality tracking on the peer that delivered the block.
     const peerInfo = this.peerInFlight.get(peerKey);
     if (peerInfo) {
-      peerInfo.count = Math.max(0, peerInfo.count - 1);
       peerInfo.lastResponse = Date.now();
       peerInfo.blocksDelivered++;
       // Decay timeout on successful response
@@ -2510,12 +2559,18 @@ export class BlockSync {
    * Used post-IBD to learn about new blocks.
    */
   private async handleInv(peer: Peer, inventory: InvVector[]): Promise<void> {
-    if (!this.ibdComplete) {
-      // During IBD, ignore inv messages
+    // Once initial sync has completed, ibdComplete transiently flips false
+    // while a newly announced tip block is in flight. Do not drop peer inv
+    // announcements during that window, or other peers' bestKnownHeight never
+    // advances to the new tip height.
+    if (!this.ibdComplete && !this.hasCompletedInitialSync) {
+      // During initial IBD, ignore inv messages
       return;
     }
 
     const blocksToRequest: Buffer[] = [];
+    const peerKey = `${peer.host}:${peer.port}`;
+    const bestHeader = this.headerSync.getBestHeader();
     // Transaction inv items to fetch, preserving the announced inv type so the
     // getdata echoes MSG_WTX/MSG_TX per the peer's wtxidrelay negotiation.
     const txsToRequest: InvVector[] = [];
@@ -2564,6 +2619,31 @@ export class BlockSync {
           !this.state.downloadedBlocks.has(hashHex)
         ) {
           blocksToRequest.push(inv.hash);
+          // Track frontier/tip inv-driven fetches in pendingBlocks so stall
+          // timeout, NOTFOUND, and peer disconnect immediately reassign them.
+          if (headerEntry.height >= this.state.nextHeightToProcess) {
+            let peerInfo = this.peerInFlight.get(peerKey);
+            if (!peerInfo) {
+              peerInfo = {
+                count: 0,
+                lastResponse: 0,
+                stallTimeout: BASE_STALL_TIMEOUT,
+                blocksDelivered: 0,
+                cooldownUntil: 0,
+              };
+              this.peerInFlight.set(peerKey, peerInfo);
+            }
+            const requestTimeout = this.isTipBlock(headerEntry.height, bestHeader)
+              ? TIP_BLOCK_STALL_TIMEOUT
+              : peerInfo.stallTimeout;
+            this.state.pendingBlocks.set(hashHex, {
+              height: headerEntry.height,
+              peer: peerKey,
+              requestedAt: Date.now(),
+              timeout: requestTimeout,
+            });
+            peerInfo.count++;
+          }
         }
       } else if (inv.type === InvType.MSG_TX || inv.type === InvType.MSG_WTX) {
         // Classic transaction announcement → getdata (BIP-339 aware).
@@ -3330,6 +3410,22 @@ export class BlockSync {
   }
 
   /**
+   * True when `height` is a live tip-follow block (post-initial-sync, or
+   * within TIP_STALL_WINDOW of a min-work-satisfied bestHeader) that should
+   * use the prompt TIP_BLOCK_STALL_TIMEOUT rather than the 120s IBD timeout.
+   */
+  private isTipBlock(height: number, bestHeader: HeaderChainEntry | null): boolean {
+    if (this.hasCompletedInitialSync) {
+      return true;
+    }
+    return (
+      bestHeader !== null &&
+      bestHeader.height - height < TIP_STALL_WINDOW &&
+      bestHeader.chainWork >= this.params.nMinimumChainWork
+    );
+  }
+
+  /**
    * Request the next batch of blocks from available peers.
    */
   requestBlocks(): void {
@@ -3555,9 +3651,43 @@ export class BlockSync {
       // For blocks near the processing frontier, strongly prefer the best peer
       const isCritical = (height - this.state.nextHeightToProcess) < criticalWindow;
       const startIdx = isCritical ? 0 : peerIndex;
+      const tipBlock = this.isTipBlock(height, bestHeader);
 
-      // Find a peer with capacity
+      // Find a peer with capacity:
+      //   Pass 1: healthy, non-cooldown peer that announced this height (when
+      //           any peer has announced it) — preserves no-NOTFOUND preference.
+      //   Pass 2: if every peer that announced this height is stalling, in
+      //           cooldown, or at capacity, assign to any other healthy
+      //           non-cooldown peer rather than looping back to the stalled
+      //           announcer (the 1745s live tip-block stall trap).
+      //   Pass 3: last-resort fallback to any peer with capacity (even if in
+      //           cooldown or stalling) so single-peer setups never wedge.
       let assigned = false;
+      const assignTo = (peer: Peer, peerKey: string, peerInfo: PeerInFlight): void => {
+        const queue = peerQueues.get(peerKey)!;
+        queue.push(headerEntry.hash);
+        this.state.pendingBlocks.set(hashHex, {
+          height,
+          peer: peerKey,
+          requestedAt: Date.now(),
+          timeout: tipBlock ? TIP_BLOCK_STALL_TIMEOUT : peerInfo.stallTimeout,
+        });
+        peerInfo.count++;
+        assigned = true;
+        requested++;
+      };
+
+      const assignNow = Date.now();
+      const anyHealthyAnnouncer =
+        someoneAnnounced &&
+        peerList.some((p) => {
+          if (!announced(p)) return false;
+          const pi = this.peerInFlight.get(`${p.host}:${p.port}`)!;
+          return (
+            pi.stallTimeout < MAX_STALL_TIMEOUT &&
+            pi.cooldownUntil <= assignNow
+          );
+        });
       for (let attempts = 0; attempts < peerList.length; attempts++) {
         const idx = isCritical ? attempts : ((startIdx + attempts) % peerList.length);
         const peer = peerList[idx % peerList.length];
@@ -3575,27 +3705,13 @@ export class BlockSync {
           if (!isCritical) peerIndex++;
           continue;
         }
-        // Skip peers in cooldown after stalling
-        if (peerInfo.cooldownUntil > Date.now()) {
+        // Skip peers in cooldown after stalling or NOTFOUND
+        if (peerInfo.cooldownUntil > assignNow) {
           if (!isCritical) peerIndex++;
           continue;
         }
         if (peerInfo.count < MAX_IN_FLIGHT_PER_PEER) {
-          // Assign to this peer
-          const queue = peerQueues.get(peerKey)!;
-          queue.push(headerEntry.hash);
-
-          // Track pending
-          this.state.pendingBlocks.set(hashHex, {
-            height,
-            peer: peerKey,
-            requestedAt: Date.now(),
-            timeout: peerInfo.stallTimeout,
-          });
-
-          peerInfo.count++;
-          assigned = true;
-          requested++;
+          assignTo(peer, peerKey, peerInfo);
           if (!isCritical) peerIndex++;
           break;
         }
@@ -3603,39 +3719,51 @@ export class BlockSync {
         if (!isCritical) peerIndex++;
       }
 
-      if (!assigned) {
-        // All responsive peers at capacity (or all peers are stalling).
-        // Fall back to using ANY peer with capacity, even if stalling.
-        // This prevents permanent stalls when all peers have high timeouts.
+      if (!assigned && someoneAnnounced && !anyHealthyAnnouncer) {
+        // Pass 2: no healthy announcing peer exists (every announcer is
+        // stalling or in cooldown). Prefer any healthy non-cooldown peer over
+        // re-assigning to a stalled announcer. Never bypass announced(peer)
+        // when a healthy announcer is merely busy at MAX_IN_FLIGHT_PER_PEER.
+        for (let attempts = 0; attempts < peerList.length; attempts++) {
+          const idx = isCritical ? attempts : ((startIdx + attempts) % peerList.length);
+          const peer = peerList[idx % peerList.length];
+          const peerKey = `${peer.host}:${peer.port}`;
+          const peerInfo = this.peerInFlight.get(peerKey)!;
+          if (peerInfo.stallTimeout >= MAX_STALL_TIMEOUT) continue;
+          if (peerInfo.cooldownUntil > assignNow) continue;
+          if (peerInfo.count < MAX_IN_FLIGHT_PER_PEER) {
+            assignTo(peer, peerKey, peerInfo);
+            if (!isCritical) peerIndex++;
+            break;
+          }
+        }
+      }
+
+      if (!assigned && !anyHealthyAnnouncer) {
+        // Pass 3: no healthy announcer exists and all healthy peers are in
+        // cooldown / stalling (e.g. single-peer setup). Fall back to ANY peer
+        // with capacity that has not just replied NOTFOUND, so downloads never
+        // permanently wedge and NOTFOUND never causes a synchronous spin loop.
         for (let attempts = 0; attempts < peerList.length; attempts++) {
           const peer = peerList[peerIndex % peerList.length];
           const fbKey = `${peer.host}:${peer.port}`;
           const fbInfo = this.peerInFlight.get(fbKey)!;
-          if (someoneAnnounced && !announced(peer)) {
+          if ((fbInfo.notFoundUntil ?? 0) > assignNow) {
             peerIndex++;
             continue;
           }
           if (fbInfo.count < MAX_IN_FLIGHT_PER_PEER) {
-            const queue = peerQueues.get(fbKey)!;
-            queue.push(headerEntry.hash);
-            this.state.pendingBlocks.set(hashHex, {
-              height,
-              peer: fbKey,
-              requestedAt: Date.now(),
-              timeout: fbInfo.stallTimeout,
-            });
-            fbInfo.count++;
-            assigned = true;
-            requested++;
+            assignTo(peer, fbKey, fbInfo);
             peerIndex++;
             break;
           }
           peerIndex++;
         }
-        if (!assigned) {
-          // Truly at capacity
-          break;
-        }
+      }
+      if (!assigned) {
+        // Truly at capacity, waiting on busy healthy announcer, or all peers
+        // are in NOTFOUND cooldown.
+        break;
       }
 
       this.state.nextHeightToRequest++;
@@ -3690,12 +3818,22 @@ export class BlockSync {
         // request that was never sent (the blockbrew-wedge shape; old
         // recovery was the 120s stall timeout).
         const revertKey = `${peer.host}:${peer.port}`;
+        const revertInfo = this.peerInFlight.get(revertKey);
         for (const hash of batch) {
           const hex = hash.toString("hex");
           peer.removeBlockInFlight(hex);
           const pending = this.state.pendingBlocks.get(hex);
           if (pending && pending.peer === revertKey) {
             this.state.pendingBlocks.delete(hex);
+            if (revertInfo) {
+              revertInfo.count = Math.max(0, revertInfo.count - 1);
+            }
+            if (pending.height < this.state.nextHeightToRequest) {
+              this.state.nextHeightToRequest = Math.max(
+                pending.height,
+                this.state.nextHeightToProcess
+              );
+            }
           }
         }
         console.warn(
@@ -6754,10 +6892,21 @@ export class BlockSync {
       }
       this.requestBlocks();
     }
+    const critHeaderEntry =
+      bestHeader && this.state.nextHeightToProcess <= bestHeader.height
+        ? this.headerSync.getHeaderByHeight(this.state.nextHeightToProcess)
+        : undefined;
+    const critMissingFromPipeline =
+      critHeaderEntry !== undefined &&
+      critHeaderEntry.status !== "invalid" &&
+      !this.state.pendingBlocks.has(critHeaderEntry.hash.toString("hex")) &&
+      !this.state.downloadedBlocks.has(critHeaderEntry.hash.toString("hex")) &&
+      !this.forkBodiesOnDisk.has(critHeaderEntry.hash.toString("hex"));
+
     if (
       bestHeader &&
       this.state.nextHeightToProcess <= bestHeader.height &&
-      this.state.pendingBlocks.size === 0 &&
+      (this.state.pendingBlocks.size === 0 || critMissingFromPipeline) &&
       this.state.downloadedBlocks.size < MAX_DOWNLOADED_BUFFER
     ) {
       if (this.state.nextHeightToRequest > this.state.nextHeightToProcess) {

@@ -734,6 +734,15 @@ export class PeerManager {
   private networkActive: boolean;
   private lastActivity: Map<string, number>;
   private connectingPeers: Set<string>;
+  /** Connection type of each in-flight dial in connectingPeers (so feeler and
+   *  block-relay dials do not consume full-relay outbound slot budget). */
+  private connectingPeerTypes: Map<string, ConnectionType>;
+  /** Coalesced immediate refill timer triggered on outbound peer disconnect. */
+  private refillTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True while a fillConnections() pass is currently running. */
+  private refillInFlight = false;
+  /** Set if an outbound disconnect happened while fillConnections() was in flight. */
+  private refillPending = false;
   private banManager: BanManager;
 
   /** Track connection type for each peer */
@@ -976,6 +985,7 @@ export class PeerManager {
     this.shuttingDown = false;
     this.lastActivity = new Map();
     this.connectingPeers = new Set();
+    this.connectingPeerTypes = new Map();
     this.banManager = new BanManager(config.datadir);
     this.peerConnectionType = new Map();
     this.outboundNetGroups = new Set();
@@ -1571,6 +1581,13 @@ export class PeerManager {
       this.localAddrInterval = null;
     }
 
+    // Stop any queued immediate outbound refill timer
+    if (this.refillTimer) {
+      clearTimeout(this.refillTimer);
+      this.refillTimer = null;
+    }
+    this.refillPending = false;
+
     // Stop maintenance loop
     if (this.maintainInterval) {
       clearInterval(this.maintainInterval);
@@ -1617,6 +1634,7 @@ export class PeerManager {
     this.addrKnown.clear();
     this.addrRelayEnabled.clear();
     this.getaddrSent.clear();
+    this.connectingPeerTypes.clear();
 
     // Save addresses and ban list before shutdown
     await this.saveAddresses();
@@ -1704,6 +1722,7 @@ export class PeerManager {
     }
 
     this.connectingPeers.add(key);
+    this.connectingPeerTypes.set(key, connectionType);
 
     // NODE_NETWORK_LIMITED (1<<10 = 0x400) is advertised UNCONDITIONALLY for
     // this full node — it is already part of `params.services` (0x409), per
@@ -1861,6 +1880,7 @@ export class PeerManager {
       throw error;
     } finally {
       this.connectingPeers.delete(key);
+      this.connectingPeerTypes.delete(key);
     }
   }
 
@@ -1870,24 +1890,31 @@ export class PeerManager {
   disconnectPeer(key: string, ban?: boolean, reason?: string): void {
     const peer = this.peers.get(key);
     if (peer) {
+      const priorConnType = this.peerConnectionType.get(key);
       peer.disconnect(ban ? "banned" : "disconnect");
       this.peers.delete(key);
       this.lastActivity.delete(key);
 
-      // Clean up connection tracking
+      // Clean up connection tracking if peer.disconnect() did not already fire
+      // handlePeerDisconnect() (e.g. already-disconnected or mock peer).
       const connType = this.peerConnectionType.get(key);
-      this.peerConnectionType.delete(key);
-
-      if (connType !== "inbound") {
-        const netGroup = this.getNetGroupForAddr(peer.host);
-        this.outboundNetGroups.delete(netGroup);
-      } else {
-        this.inboundPeers.delete(key);
+      if (connType !== undefined) {
+        this.peerConnectionType.delete(key);
+        if (connType === "inbound") {
+          this.inboundPeers.delete(key);
+        } else if (connType !== "feeler") {
+          const netGroup = this.getNetGroupForAddr(peer.host);
+          this.outboundNetGroups.delete(netGroup);
+        }
       }
 
       if (ban) {
         // Add to ban manager with 24-hour ban
         this.banManager.ban(peer.host, DEFAULT_BAN_TIME, reason || "disconnected with ban");
+      }
+
+      if (priorConnType === "full_relay" || priorConnType === "block_relay") {
+        this.scheduleOutboundRefill();
       }
     }
 
@@ -2729,6 +2756,29 @@ export class PeerManager {
   }
 
   /**
+   * Schedule an immediate coalesced outbound replacement refill when a
+   * full-relay or block-relay outbound peer disconnects (DONE Cell 3b).
+   * Deferring via setTimeout(..., 0) lets synchronous disconnect/ban cleanup
+   * finish and coalesces simultaneous drops into one refill pass.
+   */
+  private scheduleOutboundRefill(): void {
+    if (!this.running || !this.networkActive || this.shuttingDown || this.isConnectOnly()) {
+      return;
+    }
+    if (this.refillInFlight) {
+      this.refillPending = true;
+      return;
+    }
+    if (this.refillTimer) return;
+    this.refillTimer = setTimeout(() => {
+      this.refillTimer = null;
+      this.fillConnections().catch((err) => {
+        console.error("Outbound refill error:", err);
+      });
+    }, 0);
+  }
+
+  /**
    * Fill outbound connections up to maxOutbound.
    *
    * Connection priority:
@@ -2748,6 +2798,25 @@ export class PeerManager {
     // (the ping / eviction / disconnect sweeps in maintain() run
     // unconditionally); only NEW establishment is suppressed.
     if (!this.networkActive) return;
+
+    if (this.refillInFlight) {
+      this.refillPending = true;
+      return;
+    }
+    this.refillInFlight = true;
+    try {
+      await this.fillConnectionsInner();
+    } finally {
+      this.refillInFlight = false;
+      if (this.refillPending && this.running && this.networkActive && !this.shuttingDown) {
+        this.refillPending = false;
+        this.scheduleOutboundRefill();
+      }
+    }
+  }
+
+  private async fillConnectionsInner(): Promise<void> {
+    if (!this.running || !this.networkActive) return;
 
     // Connect-only mode (`-connect`): dial ONLY the pinned peers and never
     // touch anchors / addrman candidates / DNS-derived addresses. Mirrors
@@ -2773,12 +2842,21 @@ export class PeerManager {
     let fullRelayCount = 0;
     let blockRelayCount = 0;
     for (const [key, connType] of this.peerConnectionType) {
+      const peer = this.peers.get(key);
+      if (!peer || peer.state === "disconnected") continue;
       if (connType === "full_relay") fullRelayCount++;
       else if (connType === "block_relay") blockRelayCount++;
     }
 
-    // Also count pending connections (assume they're full-relay unless specified)
-    const pendingCount = this.connectingPeers.size;
+    // Count pending connections by type so in-flight feelers or block-relay
+    // dials never steal full-relay outbound slot budget.
+    let pendingFullRelay = 0;
+    let pendingBlockRelay = 0;
+    for (const key of this.connectingPeers) {
+      const connType = this.connectingPeerTypes.get(key);
+      if (connType === "block_relay") pendingBlockRelay++;
+      else if (connType === "full_relay" || connType === undefined) pendingFullRelay++;
+    }
 
     const maxFullRelay = this.config.maxOutboundFullRelay ?? MAX_OUTBOUND_FULL_RELAY;
     const maxBlockRelay = this.config.maxOutboundBlockRelay ?? MAX_OUTBOUND_BLOCK_RELAY;
@@ -2816,12 +2894,13 @@ export class PeerManager {
     }
 
     // Second priority: Fill full-relay slots
-    const neededFullRelay = maxFullRelay - fullRelayCount - pendingCount;
+    const neededFullRelay = maxFullRelay - fullRelayCount - pendingFullRelay;
     if (neededFullRelay > 0) {
-      const candidates = this.getCandidateAddresses(neededFullRelay * 3); // Get extra in case some fail diversity check
+      const candidates = this.getCandidateAddresses(Math.max(neededFullRelay * 4, 16));
       let connected = 0;
 
       for (const info of candidates) {
+        if (!this.running || !this.networkActive) break;
         if (connected >= neededFullRelay) break;
 
         // BUG-5: resolve into a dialable string + network type.  Already
@@ -2852,12 +2931,13 @@ export class PeerManager {
     }
 
     // Third priority: Fill block-relay slots
-    const neededBlockRelay = maxBlockRelay - blockRelayCount;
+    const neededBlockRelay = maxBlockRelay - blockRelayCount - pendingBlockRelay;
     if (neededBlockRelay > 0) {
-      const candidates = this.getCandidateAddresses(neededBlockRelay * 3);
+      const candidates = this.getCandidateAddresses(Math.max(neededBlockRelay * 4, 8));
       let connected = 0;
 
       for (const info of candidates) {
+        if (!this.running || !this.networkActive) break;
         if (connected >= neededBlockRelay) break;
 
         const dialable = this.resolveDialable(info);
@@ -3202,6 +3282,12 @@ export class PeerManager {
       } catch {
         // Handler error
       }
+    }
+
+    // Immediately replace lost outbound full-relay / block-relay slots instead
+    // of waiting up to 30s for the periodic maintain() tick (DONE Cell 3b).
+    if (connType === "full_relay" || connType === "block_relay") {
+      this.scheduleOutboundRefill();
     }
   }
 
