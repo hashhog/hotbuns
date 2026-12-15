@@ -874,6 +874,10 @@ export class RPCServer {
   private sizeOnDiskCacheAt = 0;
   /** Latched IBD state. Once false, cannot go back to true. */
   private latchedIsIBD: boolean = true;
+  /** Single-flight background walk for computeSizeOnDisk(). */
+  private sizeOnDiskRefresh: Promise<number> | null = null;
+  /** True after stop() so in-flight async size_on_disk walks exit promptly. */
+  private sizeOnDiskStopped = false;
 
   /**
    * NetworkDisable flag: when true, `submitblock` and any P2P block-handler
@@ -1101,12 +1105,17 @@ export class RPCServer {
       tlsConfig = { cert: certData, key: keyData };
     }
 
+    this.sizeOnDiskStopped = false;
     this.server = Bun.serve({
       port: this.config.port,
       hostname: this.config.host,
       fetch: (req) => this.timedHandleRequest(req),
       ...(tlsConfig ? { tls: tlsConfig } : {}),
     });
+
+    // Warm the block-store size cache asynchronously so the first
+    // getblockchaininfo call does not wait on a directory walk.
+    void this.refreshSizeOnDiskAsync();
 
     const scheme = tlsEnabled ? "https" : "http";
     console.log(
@@ -1123,6 +1132,7 @@ export class RPCServer {
    * Stop the server and remove the cookie file.
    */
   stop(): void {
+    this.sizeOnDiskStopped = true;
     if (this.server) {
       this.server.stop();
       this.server = null;
@@ -1887,11 +1897,16 @@ export class RPCServer {
     const bestBlock = this.chainState.getBestBlock();
     const bestHeader = this.headerSync.getBestHeader();
 
+    // Resolve tip header from memory first so difficulty, mediantime, bits,
+    // and target do not block on a LevelDB read during compaction/flush.
+    const headerEntry = this.headerSync.getHeader(bestBlock.hash);
+
     // Calculate difficulty
-    const difficulty = await this.calculateDifficulty(bestBlock.hash);
+    const difficulty = headerEntry
+      ? this.calculateDifficultyFromBits(headerEntry.header.bits)
+      : await this.calculateDifficulty(bestBlock.hash);
 
     // Calculate median time past and tip timestamp
-    const headerEntry = this.headerSync.getHeader(bestBlock.hash);
     const mediantime = headerEntry
       ? this.headerSync.getMedianTimePast(headerEntry)
       : Math.floor(Date.now() / 1000);
@@ -1942,7 +1957,7 @@ export class RPCServer {
     const tipTargetHex = compactToBigInt(tipBitsNum).toString(16).padStart(64, "0");
 
     // size_on_disk: total block-storage bytes (Core m_blockman.CalculateCurrentUsage).
-    const sizeOnDisk = this.computeSizeOnDisk();
+    const sizeOnDisk = await this.computeSizeOnDisk();
 
     // Core v31.99 getblockchaininfo pushKV order (rpc/blockchain.cpp):
     //   chain, blocks, headers, bestblockhash, bits, target, difficulty, time,
@@ -1989,6 +2004,10 @@ export class RPCServer {
 
   /** TTL for the block-store directory size walk (ms). */
   private static readonly SIZE_ON_DISK_TTL_MS = 30_000;
+  /** Max time a cold-cache getblockchaininfo waits on the initial async walk. */
+  private static readonly SIZE_ON_DISK_COLD_WAIT_MS = 250;
+  /** Number of fs.promises.stat calls issued per async batch. */
+  private static readonly SIZE_ON_DISK_STAT_BATCH = 64;
 
   /**
    * size_on_disk: actual on-disk bytes consumed by block storage, mirroring
@@ -1999,45 +2018,106 @@ export class RPCServer {
    * blk*.dat/rev*.dat files, so the flat-file accounting in
    * PruneManager.calculateCurrentUsage() is 0 unless pruning's file tracker is
    * active. When it reports a positive value (pruning/flat-file scheme in use)
-   * we trust it; otherwise we fall back to summing the byte sizes of the files
-   * in the block-store directory (`this.db.path()`), TTL-cached so the
-   * readdir/stat walk of the (large) store runs at most once per window.
+   * we trust it; otherwise we sum the byte sizes of the files in `this.db.path()`
+   * asynchronously in chunked batches so the single-threaded JS event loop is
+   * never blocked by synchronous readdirSync/statSync over thousands of .ldb
+   * tables. Once warm, expired reads return the cached value immediately
+   * (stale-while-revalidate) while a single-flight background walk refreshes it.
    *
    * Cosmetic RPC-completeness only: no consensus/decision path reads this.
    */
-  private computeSizeOnDisk(): number {
+  private async computeSizeOnDisk(): Promise<number> {
     const tracked = this.pruneManager?.calculateCurrentUsage?.() ?? 0;
     if (tracked > 0) {
       return tracked;
     }
 
     const now = Date.now();
-    if (
-      this.sizeOnDiskCache > 0 &&
-      now - this.sizeOnDiskCacheAt < RPCServer.SIZE_ON_DISK_TTL_MS
-    ) {
-      return this.sizeOnDiskCache;
-    }
-
-    let total = 0;
-    try {
-      const dir = this.db.path();
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        try {
-          total += fs.statSync(path.join(dir, entry.name)).size;
-        } catch {
-          // File vanished mid-walk (LevelDB compaction) — skip it.
-        }
+    if (this.sizeOnDiskCacheAt > 0) {
+      if (now - this.sizeOnDiskCacheAt >= RPCServer.SIZE_ON_DISK_TTL_MS) {
+        void this.refreshSizeOnDiskAsync();
       }
-    } catch {
-      // Block-store path unavailable — fall back to the last known value (or 0).
       return this.sizeOnDiskCache;
     }
 
-    this.sizeOnDiskCache = total;
-    this.sizeOnDiskCacheAt = now;
-    return total;
+    // Cold cache: kick off the single-flight async walk and wait up to a short
+    // bound so small/warm directories return the exact total on the first call
+    // while a contended mainnet disk never stalls getblockchaininfo.
+    const refresh = this.refreshSizeOnDiskAsync();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const result = await Promise.race([
+        refresh,
+        new Promise<number>((resolve) => {
+          timer = setTimeout(
+            () => resolve(this.sizeOnDiskCache),
+            RPCServer.SIZE_ON_DISK_COLD_WAIT_MS
+          );
+          if (typeof timer === "object" && timer !== null && "unref" in timer) {
+            (timer as { unref?: () => void }).unref?.();
+          }
+        }),
+      ]);
+      return result;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Single-flight asynchronous block-store directory walk. Issues chunked
+   * fs.promises.stat calls so the event loop stays responsive to RPCs, timers,
+   * and P2P I/O even across tens of thousands of LevelDB SSTable files.
+   */
+  private refreshSizeOnDiskAsync(): Promise<number> {
+    if (this.sizeOnDiskRefresh) {
+      return this.sizeOnDiskRefresh;
+    }
+
+    const run = (async (): Promise<number> => {
+      let total = 0;
+      try {
+        const dir = this.db.path();
+        if (this.sizeOnDiskStopped) return this.sizeOnDiskCache;
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (let i = 0; i < entries.length; i += RPCServer.SIZE_ON_DISK_STAT_BATCH) {
+          if (this.sizeOnDiskStopped) return this.sizeOnDiskCache;
+          const end = Math.min(i + RPCServer.SIZE_ON_DISK_STAT_BATCH, entries.length);
+          const batch: Promise<number>[] = [];
+          for (let j = i; j < end; j++) {
+            const entry = entries[j];
+            if (!entry.isFile()) continue;
+            batch.push(
+              fs.promises
+                .stat(path.join(dir, entry.name))
+                .then((st) => st.size)
+                .catch(() => 0)
+            );
+          }
+          if (batch.length > 0) {
+            const sizes = await Promise.all(batch);
+            for (const s of sizes) total += s;
+          }
+        }
+      } catch {
+        // Block-store path unavailable — fall back to the last known value (or 0).
+        return this.sizeOnDiskCache;
+      }
+
+      if (!this.sizeOnDiskStopped) {
+        this.sizeOnDiskCache = total;
+        this.sizeOnDiskCacheAt = Date.now();
+      }
+      return total;
+    })();
+
+    const tracked = run.finally(() => {
+      if (this.sizeOnDiskRefresh === tracked) {
+        this.sizeOnDiskRefresh = null;
+      }
+    });
+    this.sizeOnDiskRefresh = tracked;
+    return tracked;
   }
 
   /**

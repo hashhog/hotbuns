@@ -1686,6 +1686,9 @@ export class Mempool {
   /** Map of cluster ID -> Cluster object with linearization. */
   private clusterCache: Map<string, Cluster>;
 
+  /** Lazy min-heap of cluster tail-chunk feerates for O(log N) eviction picks. */
+  private tailChunkHeap: Array<{ feeRate: number; clusterId: string; cluster: Cluster }>;
+
   /** Whether cluster cache needs to be rebuilt. */
   private clusterCacheDirty: boolean;
   /**
@@ -1768,6 +1771,7 @@ export class Mempool {
     this.tipMTP = 0;
     this.clusters = new UnionFind();
     this.clusterCache = new Map();
+    this.tailChunkHeap = [];
     this.clusterCacheDirty = false;
     this.notificationEmitter = notificationEmitter;
     this.mempoolSequence = 0n;
@@ -3036,6 +3040,9 @@ export class Mempool {
         // Remove without removing dependents since we're removing all of them
         this.removeTransactionInternal(conflictEntry.txid);
       }
+      if (conflictsToEvict.length > 0) {
+        this.clusterCacheDirty = true;
+      }
     }
 
     // Calculate ancestor stats before creating entry
@@ -3334,6 +3341,7 @@ export class Mempool {
   private rebuildClusters(): void {
     this.clusters.clear();
     this.clusterCache.clear();
+    this.tailChunkHeap.length = 0;
 
     // Create singleton sets for all remaining transactions
     for (const txidHex of this.entries.keys()) {
@@ -3365,30 +3373,22 @@ export class Mempool {
       entry.descendantSize = entry.vsize;
     }
 
-    // Recalculate ancestors for each entry
-    for (const [txidHex, entry] of this.entries) {
+    // Recalculate ancestors and descendants in a single pass; skip singletons
+    // (dependsOn.size === 0) to avoid allocating 2N temporary sets per block.
+    for (const [, entry] of this.entries) {
+      if (entry.dependsOn.size === 0) continue;
       const ancestors = this.getAncestorSet(entry.dependsOn);
       let ancestorSize = entry.vsize;
       for (const ancestorTxidHex of ancestors) {
         const ancestor = this.entries.get(ancestorTxidHex);
         if (ancestor) {
           ancestorSize += ancestor.vsize;
-        }
-      }
-      entry.ancestorCount = ancestors.size + 1;
-      entry.ancestorSize = ancestorSize;
-    }
-
-    // Recalculate descendants: for each entry, increment all its ancestors' descendant counts
-    for (const [txidHex, entry] of this.entries) {
-      const ancestors = this.getAncestorSet(entry.dependsOn);
-      for (const ancestorTxidHex of ancestors) {
-        const ancestor = this.entries.get(ancestorTxidHex);
-        if (ancestor) {
           ancestor.descendantCount += 1;
           ancestor.descendantSize += entry.vsize;
         }
       }
+      entry.ancestorCount = ancestors.size + 1;
+      entry.ancestorSize = ancestorSize;
     }
   }
 
@@ -3863,6 +3863,7 @@ export class Mempool {
 
       this.recordEntryOrder(txidHex, entry);
       this.entries.set(txidHex, entry);
+      this.clusterCacheDirty = true;
       this.indexWtxid(txidHex, tx);
       this.currentSize += vsize;
       this.trackEntryAdded(tx, vsize);
@@ -4746,6 +4747,9 @@ export class Mempool {
         this.removeTransactionInternal(entry.txid);
       }
     }
+    if (stage.size > 0) {
+      this.clusterCacheDirty = true;
+    }
 
     return stage.size;
   }
@@ -4848,32 +4852,23 @@ export class Mempool {
   private evict(): void {
     this.rebuildClusterCache();
 
+    const incrementalRelayKvB = Math.round(this.incrementalRelayFee * 1000);
 
     while (
       this.isOverLimit() &&
       this.entries.size > 0
     ) {
-      // Find the worst chunk across all clusters.
-      // "Worst" = lowest chunk fee rate in the last (tail) position of some
-      // cluster's linearization, since linearizations are sorted best-first.
-      // We scan all cluster linearizations and pick the lowest tail-chunk.
-      let worstChunkTxids: string[] = [];
-      let worstChunkFeeRate = Infinity;
-      let worstChunkTotalVsize = 0;
-      let worstChunkTotalFee = 0n;
+      // Pop the cluster with the lowest tail-chunk fee rate from the lazy
+      // min-heap in O(log N) amortized time instead of scanning and rebuilding
+      // every cluster on each eviction.
+      const worstCluster = this.popWorstCluster();
+      if (!worstCluster) break;
 
-      for (const [, cluster] of this.clusterCache) {
-        const lin = cluster.linearization;
-        if (lin.chunks.length === 0) continue;
-        // The last chunk in the linearization has the lowest fee rate.
-        const tailChunk = lin.chunks[lin.chunks.length - 1];
-        if (tailChunk.feeRate < worstChunkFeeRate) {
-          worstChunkFeeRate = tailChunk.feeRate;
-          worstChunkTxids = Array.from(tailChunk.txids);
-          worstChunkTotalVsize = tailChunk.totalVsize;
-          worstChunkTotalFee = tailChunk.totalFee;
-        }
-      }
+      const lin = worstCluster.linearization;
+      const tailChunk = lin.chunks[lin.chunks.length - 1];
+      const worstChunkTxids = Array.from(tailChunk.txids);
+      const worstChunkTotalVsize = tailChunk.totalVsize;
+      const worstChunkTotalFee = tailChunk.totalFee;
 
       if (worstChunkTxids.length === 0) break;
 
@@ -4887,12 +4882,18 @@ export class Mempool {
         worstChunkTotalVsize > 0
           ? Math.floor((Number(worstChunkTotalFee) * 1000) / worstChunkTotalVsize)
           : 0;
-      const incrementalRelayKvB = Math.round(this.incrementalRelayFee * 1000);
       const removedKvB = chunkFeeRateKvB + incrementalRelayKvB;
 
       this.trackPackageRemoved(removedKvB);
 
-      // Remove all transactions in the chunk.
+      // Remove the affected cluster from clusterCache and adjust usage correction.
+      this.clusterCache.delete(worstCluster.id);
+      this.clusterUsageCorrection -= coreClusterUsageCorrection(
+        worstCluster.txids.size,
+        lin.chunks.length
+      );
+
+      // Remove all transactions in the tail chunk.
       // removeTransactionInternal handles descendant stats + index cleanup.
       for (const txidHex of worstChunkTxids) {
         if (this.entries.has(txidHex)) {
@@ -4901,9 +4902,49 @@ export class Mempool {
         }
       }
 
-      // Rebuild cluster cache after removals to get the next worst chunk.
-      this.clusterCacheDirty = true;
-      this.rebuildClusterCache();
+      // Incrementally update UnionFind and clusterCache ONLY for this cluster
+      // (<= MAX_CLUSTER_COUNT = 64 txs), leaving all other clusters untouched.
+      const remaining: string[] = [];
+      for (const id of worstCluster.txids) {
+        if (this.entries.has(id)) {
+          remaining.push(id);
+        }
+      }
+
+      const oldMembers = Array.from(this.clusters.membersOfRoot(worstCluster.id));
+      for (const id of oldMembers) {
+        this.clusters.remove(id);
+      }
+
+      if (remaining.length > 0) {
+        // Re-partition surviving members (evicting a shared child can split
+        // a cluster into multiple connected components).
+        const remSet = new Set(remaining);
+        for (const id of remaining) {
+          this.clusters.makeSet(id);
+        }
+        for (const id of remaining) {
+          const entry = this.entries.get(id)!;
+          for (const parentTxidHex of entry.dependsOn) {
+            if (remSet.has(parentTxidHex)) {
+              this.clusters.union(id, parentTxidHex);
+            }
+          }
+        }
+        const subClusters = new Map<string, Set<string>>();
+        for (const id of remaining) {
+          const subRoot = this.clusters.find(id);
+          let set = subClusters.get(subRoot);
+          if (!set) {
+            set = new Set();
+            subClusters.set(subRoot, set);
+          }
+          set.add(id);
+        }
+        for (const [subRoot, subTxids] of subClusters) {
+          this.buildCachedCluster(subRoot, subTxids, true);
+        }
+      }
     }
 
     // The evicted feerate lives only in the rolling minimum
@@ -5005,6 +5046,7 @@ export class Mempool {
     this.minFeeRate = DEFAULT_MIN_FEE_RATE;
     this.clusters.clear();
     this.clusterCache.clear();
+    this.tailChunkHeap.length = 0;
     this.clusterCacheDirty = false;
     // Reset rolling fee state.
     this.rollingMinimumFeeRate = 0;
@@ -5212,50 +5254,100 @@ export class Mempool {
 
   /**
    * Add a transaction to the cluster structure.
-   * Updates union-find and marks cluster cache as dirty.
+   * Updates union-find and keeps clusterCache incrementally up-to-date when it
+   * is already clean so steady-state admission at maxmempool does not trigger
+   * an O(N) full rebuild on every transaction.
    */
   private addToCluster(txidHex: string, parentTxids: Set<string>): void {
-    // Create a new singleton cluster for this tx
-    this.clusters.makeSet(txidHex);
-
-    // Union with all parent clusters
-    let joined = false;
+    const inPoolParents: string[] = [];
     for (const parentTxidHex of parentTxids) {
       if (this.entries.has(parentTxidHex)) {
-        this.clusters.union(txidHex, parentTxidHex);
-        joined = true;
+        inPoolParents.push(parentTxidHex);
       }
     }
-    if (joined) this.clusterJoinsSinceRebuild++;
 
-    // Mark cache as dirty since cluster structure changed
-    this.clusterCacheDirty = true;
+    if (this.clusterCacheDirty || !this.entries.has(txidHex)) {
+      this.clusters.makeSet(txidHex);
+      for (const parentTxidHex of inPoolParents) {
+        this.clusters.union(txidHex, parentTxidHex);
+      }
+      if (inPoolParents.length > 0) this.clusterJoinsSinceRebuild++;
+      this.clusterCacheDirty = true;
+      return;
+    }
+
+    if (inPoolParents.length === 0) {
+      // Common singleton case: O(log N) heap insert, zero full rebuild.
+      this.clusters.makeSet(txidHex);
+      this.buildCachedCluster(txidHex, new Set([txidHex]), true);
+      return;
+    }
+
+    // Multi-tx join: replace only the affected parent clusters (<= 64 txs).
+    const oldRoots = new Set<string>();
+    for (const parentTxidHex of inPoolParents) {
+      oldRoots.add(this.clusters.find(parentTxidHex));
+    }
+    for (const oldRoot of oldRoots) {
+      const oldCluster = this.clusterCache.get(oldRoot);
+      if (oldCluster) {
+        this.clusterUsageCorrection -= coreClusterUsageCorrection(
+          oldCluster.txids.size,
+          oldCluster.linearization.chunks.length
+        );
+        this.clusterCache.delete(oldRoot);
+      }
+    }
+
+    this.clusters.makeSet(txidHex);
+    for (const parentTxidHex of inPoolParents) {
+      this.clusters.union(txidHex, parentTxidHex);
+    }
+    const newRoot = this.clusters.find(txidHex);
+    const txids = new Set<string>();
+    for (const id of this.clusters.membersOfRoot(newRoot)) {
+      if (this.entries.has(id)) {
+        txids.add(id);
+      }
+    }
+    this.buildCachedCluster(newRoot, txids, true);
   }
 
   /**
-   * Rebuild the cluster cache from scratch.
-   * Called lazily when cluster information is needed.
+   * Build and cache a single cluster, updating entry scores, usage correction,
+   * and optionally pushing its tail chunk onto the eviction min-heap.
    */
-  private rebuildClusterCache(): void {
-    if (!this.clusterCacheDirty) return;
-
-    this.clusterCache.clear();
-    let usageCorrection = 0;
-
-    // Group transactions by cluster ID
-    const clusterTxids = new Map<string, Set<string>>();
-    for (const txidHex of this.entries.keys()) {
-      const clusterId = this.clusters.find(txidHex);
-      if (!clusterTxids.has(clusterId)) {
-        clusterTxids.set(clusterId, new Set());
-      }
-      clusterTxids.get(clusterId)!.add(txidHex);
-    }
-
-    // Build cluster objects with linearization
-    for (const [clusterId, txids] of clusterTxids) {
+  private buildCachedCluster(
+    clusterId: string,
+    txids: Set<string>,
+    pushToHeap: boolean
+  ): Cluster {
+    let cluster: Cluster;
+    if (txids.size === 1) {
+      const txidHex = txids.values().next().value as string;
+      const entry = this.entries.get(txidHex)!;
+      const modFee = this.getEntryModifiedFee(entry);
+      const modRate = this.getEntryModifiedFeeRate(entry);
+      const chunk: Chunk = {
+        txids: new Set([txidHex]),
+        totalFee: modFee,
+        totalVsize: entry.vsize,
+        feeRate: modRate,
+      };
+      cluster = {
+        id: clusterId,
+        txids,
+        totalFee: entry.fee,
+        totalVsize: entry.vsize,
+        linearization: {
+          chunks: [chunk],
+          txToChunk: new Map([[txidHex, 0]]),
+        },
+      };
+      entry.clusterId = clusterId;
+      entry.miningScore = modRate;
+    } else {
       const linearization = this.linearizeCluster(txids);
-
       let totalFee = 0n;
       let totalVsize = 0;
       for (const txidHex of txids) {
@@ -5263,19 +5355,13 @@ export class Mempool {
         totalFee += entry.fee;
         totalVsize += entry.vsize;
       }
-
-      const cluster: Cluster = {
+      cluster = {
         id: clusterId,
         txids,
         totalFee,
         totalVsize,
         linearization,
       };
-
-      this.clusterCache.set(clusterId, cluster);
-      usageCorrection += coreClusterUsageCorrection(txids.size, linearization.chunks.length);
-
-      // Update mining scores for all transactions in this cluster
       for (let chunkIdx = 0; chunkIdx < linearization.chunks.length; chunkIdx++) {
         const chunk = linearization.chunks[chunkIdx];
         for (const txidHex of chunk.txids) {
@@ -5288,7 +5374,122 @@ export class Mempool {
       }
     }
 
-    this.clusterUsageCorrection = usageCorrection;
+    this.clusterCache.set(clusterId, cluster);
+    this.clusterUsageCorrection += coreClusterUsageCorrection(
+      txids.size,
+      cluster.linearization.chunks.length
+    );
+    if (pushToHeap) {
+      this.pushTailChunk(cluster);
+    }
+    return cluster;
+  }
+
+  private pushTailChunk(cluster: Cluster): void {
+    const chunks = cluster.linearization.chunks;
+    if (chunks.length === 0) return;
+    const heap = this.tailChunkHeap;
+    const feeRate = chunks[chunks.length - 1].feeRate;
+    heap.push({ feeRate, clusterId: cluster.id, cluster });
+    let i = heap.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (heap[parent].feeRate <= heap[i].feeRate) break;
+      const tmp = heap[parent];
+      heap[parent] = heap[i];
+      heap[i] = tmp;
+      i = parent;
+    }
+    if (heap.length > this.clusterCache.size * 4 + 1024) {
+      this.rebuildTailChunkHeap();
+    }
+  }
+
+  private siftDownTailChunk(i: number): void {
+    const heap = this.tailChunkHeap;
+    const n = heap.length;
+    for (;;) {
+      const left = (i << 1) + 1;
+      const right = left + 1;
+      let smallest = i;
+      if (left < n && heap[left].feeRate < heap[smallest].feeRate) {
+        smallest = left;
+      }
+      if (right < n && heap[right].feeRate < heap[smallest].feeRate) {
+        smallest = right;
+      }
+      if (smallest === i) break;
+      const tmp = heap[i];
+      heap[i] = heap[smallest];
+      heap[smallest] = tmp;
+      i = smallest;
+    }
+  }
+
+  private rebuildTailChunkHeap(): void {
+    const heap: Array<{ feeRate: number; clusterId: string; cluster: Cluster }> = [];
+    for (const cluster of this.clusterCache.values()) {
+      const chunks = cluster.linearization.chunks;
+      if (chunks.length === 0) continue;
+      heap.push({
+        feeRate: chunks[chunks.length - 1].feeRate,
+        clusterId: cluster.id,
+        cluster,
+      });
+    }
+    this.tailChunkHeap = heap;
+    for (let i = (heap.length >> 1) - 1; i >= 0; i--) {
+      this.siftDownTailChunk(i);
+    }
+  }
+
+  private popWorstCluster(): Cluster | null {
+    const heap = this.tailChunkHeap;
+    while (heap.length > 0) {
+      const top = heap[0];
+      const last = heap.pop()!;
+      if (heap.length > 0) {
+        heap[0] = last;
+        this.siftDownTailChunk(0);
+      }
+      if (
+        this.clusterCache.get(top.clusterId) === top.cluster &&
+        top.cluster.linearization.chunks.length > 0
+      ) {
+        return top.cluster;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Rebuild the cluster cache from scratch.
+   * Called lazily when cluster information is needed.
+   */
+  private rebuildClusterCache(): void {
+    if (!this.clusterCacheDirty) return;
+
+    this.clusterCache.clear();
+    this.clusterUsageCorrection = 0;
+
+    // Group transactions by cluster ID
+    const clusterTxids = new Map<string, Set<string>>();
+    for (const txidHex of this.entries.keys()) {
+      const clusterId = this.clusters.find(txidHex);
+      let set = clusterTxids.get(clusterId);
+      if (!set) {
+        set = new Set();
+        clusterTxids.set(clusterId, set);
+      }
+      set.add(txidHex);
+    }
+
+    // Build cluster objects with linearization
+    for (const [clusterId, txids] of clusterTxids) {
+      this.buildCachedCluster(clusterId, txids, false);
+    }
+
+    this.rebuildTailChunkHeap();
     this.clusterJoinsSinceRebuild = 0;
     this.clusterCacheDirty = false;
   }

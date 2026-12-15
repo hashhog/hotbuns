@@ -3191,7 +3191,7 @@ async function startNode(config: NodeConfig): Promise<void> {
         }
         const height = chainState.getBestBlock().height;
         const peers = peerManager.getConnectedPeers().length;
-        const mempoolCount = mempool.getInfo().size;
+        const mempoolCount = mempool.getSize();
         // Process memory gauges (bytes) — same values the IBD log prints
         // (sync/blocks.ts:3757). Surfaces the IBD-phase real-leak / native
         // (mimalloc) retention that the MemoryMax cgroup cap backstops.
