@@ -804,7 +804,7 @@ export class ChainDB {
     const s = this.stagedHeights.get(height);
     if (s && s.seq <= seq) {
       this.stagedHeights.delete(height);
-      if (now !== null && now.equals(s.hash) && s.nTx > 0) {
+      if (now !== null && now.equals(s.hash) && (s.nTx > 0 || s.statusBits || s.dataPos)) {
         this.stagedNTxOnly.set(height, s);
         return;
       }
@@ -833,20 +833,27 @@ export class ChainDB {
     if (!staged) return record;
     const maybeOverlaid =
       record.nTx === staged.nTx ||
-      (staged.statusBits !== undefined && (record.status & staged.statusBits) === staged.statusBits) ||
+      (staged.statusBits !== undefined && (record.status & staged.statusBits) !== 0) ||
       (staged.dataPos !== undefined && record.dataPos === staged.dataPos);
     if (!maybeOverlaid) return record;
     const durable = await this.db.get(makeKey(DBPrefix.BLOCK_INDEX, hash));
     const durableRec = durable === undefined ? null : deserializeBlockIndex(durable);
     const durableNTx = durableRec?.nTx ?? 0;
+    const durableStatus = durableRec?.status ?? 0;
     const nextNTx = record.nTx === staged.nTx ? durableNTx : record.nTx;
+    const nextStatus =
+      staged.statusBits !== undefined
+        ? (record.status & ~staged.statusBits) | (durableStatus & staged.statusBits)
+        : record.status;
     const nextDataPos =
       staged.dataPos && record.dataPos === staged.dataPos
         ? (durableRec?.dataPos ?? 0)
         : record.dataPos;
-    return nextNTx === record.nTx && nextDataPos === record.dataPos
+    return nextNTx === record.nTx &&
+      nextStatus === record.status &&
+      nextDataPos === record.dataPos
       ? record
-      : { ...record, nTx: nextNTx, dataPos: nextDataPos };
+      : { ...record, nTx: nextNTx, status: nextStatus, dataPos: nextDataPos };
   }
 
   private withHeightIndexLock<T>(fn: () => Promise<T>): Promise<T> {

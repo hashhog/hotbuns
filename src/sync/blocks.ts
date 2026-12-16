@@ -2318,6 +2318,11 @@ export class BlockSync {
   private async handleBlockTxn(peer: Peer, payload: BlockTxnPayload): Promise<void> {
     const peerKey = `${peer.host}:${peer.port}`;
     const hashHex = payload.blockHash.toString("hex");
+    // Ignore unsolicited, duplicate, or late blocktxn messages for which we
+    // did not request missing transactions from this peer.
+    if (!this.compactBlockManager.hasPendingBlockTxn(peerKey, hashHex)) {
+      return;
+    }
     const headerEntry = this.headerSync.getHeader(payload.blockHash);
     const segwitActive = headerEntry ? headerEntry.height >= this.params.segwitHeight : true;
     const block = this.compactBlockManager.handleBlockTxn(peerKey, payload, segwitActive);
@@ -2325,7 +2330,15 @@ export class BlockSync {
       await this.handleBlock(peer, block);
       return;
     }
-    if (headerEntry && !this.state.downloadedBlocks.has(hashHex)) {
+    if (
+      headerEntry &&
+      headerEntry.status !== "invalid" &&
+      !this.state.downloadedBlocks.has(hashHex) &&
+      !(
+        headerEntry.height < this.state.nextHeightToProcess &&
+        this.isAncestorOfActiveTip(payload.blockHash, headerEntry.height)
+      )
+    ) {
       this.fallbackFullBlockFromCompact(peer, payload.blockHash, hashHex, headerEntry.height);
     }
   }
@@ -2436,6 +2449,9 @@ export class BlockSync {
     // Remove from pending
     this.state.pendingBlocks.delete(hashHex);
     this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
+    if (pending.peer !== peerKey) {
+      this.compactBlockManager.clearPendingBlockTxn(pending.peer, hashHex);
+    }
     if (pending.height === this.state.nextHeightToProcess) {
       this.clearTipHedgeTimer();
     }
@@ -5070,6 +5086,16 @@ export class BlockSync {
     );
     if (flushedTipEntry && this.lastFlushedHeight > 0) {
       this.discardView(flushedTipEntry.hash);
+      if (
+        this.chainStateManager &&
+        this.chainStateManager.getBestBlock().height > this.lastFlushedHeight
+      ) {
+        this.chainStateManager.updateTip(
+          flushedTipEntry.hash,
+          this.lastFlushedHeight,
+          flushedTipEntry.chainWork
+        );
+      }
     } else if (this.lastFlushedHeight === 0) {
       // Pre-first-flush: the on-disk UTXO set is the genesis state.
       // The all-zero "fresh view" sentinel is correct here. Set it
@@ -5113,16 +5139,18 @@ export class BlockSync {
         `threw — NOT a block verdict (no mark, no punishment); discarding the ` +
         `unflushed view and retrying from height ${this.lastFlushedHeight + 1}: ${msg}`
     );
+    let usedPerBlockRollback = false;
     if (this.reorgAbortRestoredTip !== null) {
       // connectBlock already restored the original active tip (reorg).
       this.reorgAbortRestoredTip = null;
     } else if (this.rolledBackFailedBlockTx) {
       this.rolledBackFailedBlockTx = false;
+      usedPerBlockRollback = true;
     } else {
       this.discardUnflushedView();
     }
     this.reorgInvalidIntermediate = null;
-    const rewindTo = this.lastFlushedHeight + 1;
+    const rewindTo = usedPerBlockRollback ? height : this.lastFlushedHeight + 1;
     this.state.nextHeightToProcess = rewindTo;
     this.state.nextHeightToRequest = rewindTo;
     this.state.downloadedBlocks.clear();
@@ -6151,6 +6179,8 @@ export class BlockSync {
           `[connect] refusing block ${hashHex.slice(0, 16)} at height ${height}: ${why} ` +
             `(block or ancestor is marked failed)`
         );
+        // No UTXO mutation occurred; preserve any earlier valid unflushed blocks.
+        this.rolledBackFailedBlockTx = true;
         return false;
       }
     }
@@ -6350,7 +6380,12 @@ export class BlockSync {
       const m = `Block ${hashHex.slice(0, 16)}... at height ${height} failed validation: ${validation.error}`;
       console.warn(m);
       this.recordConnectError(m);
-      abortFailedReorg();
+      if (reorgAttempted) {
+        abortFailedReorg();
+      } else {
+        // UTXO view was not mutated; preserve earlier valid unflushed blocks.
+        this.rolledBackFailedBlockTx = true;
+      }
       return false;
     }
 
@@ -6360,7 +6395,11 @@ export class BlockSync {
       const m = `Block ${hashHex.slice(0, 16)}... does not match expected header at height ${height}`;
       console.warn(m);
       this.recordConnectError(m);
-      abortFailedReorg();
+      if (reorgAttempted) {
+        abortFailedReorg();
+      } else {
+        this.rolledBackFailedBlockTx = true;
+      }
       return false;
     }
 
@@ -6386,7 +6425,11 @@ export class BlockSync {
       const m = `Block ${hashHex.slice(0, 16)}... at height ${height} not connected: ${err.message}`;
       console.warn(m);
       this.recordConnectError(m);
-      abortFailedReorg();
+      if (reorgAttempted) {
+        abortFailedReorg();
+      } else {
+        this.rolledBackFailedBlockTx = true;
+      }
       return false;
     }
 
@@ -6508,6 +6551,7 @@ export class BlockSync {
     } catch (err) {
       if (usePerBlockTx) {
         this.utxoManager.rollbackBlockTx();
+        this.rolledBackFailedBlockTx = true;
       }
       throw err;
     }

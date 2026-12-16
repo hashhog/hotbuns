@@ -815,4 +815,145 @@ describe("Cell 1b(a): post-IBD tip-follow latency (BIP-152, 1.5s hedge, non-bloc
     await bs.stop();
     expect((await db.getChainState())?.bestHeight).toBe(104);
   });
+
+  test("post-IBD deferred flush + pre-connect validateBlock failure: preserves unflushed tip coins, staged height, and chainState", async () => {
+    const blocks = buildChain(2);
+    const peerA = createMockPeer("10.0.10.1", 8333, 2);
+    const pm = createMockPeerManager([peerA]);
+
+    await headerSync.processHeaders(blocks.map((b) => b.header), peerA as any);
+    const bs = new BlockSync(db, REGTEST, headerSync, pm as any, chainState);
+    await bs.start();
+    await bs.handleBlock(peerA as any, blocks[0]!);
+    await bs.handleBlock(peerA as any, blocks[1]!);
+    expect(bs.isIBDComplete()).toBe(true);
+    expect((await db.getChainState())?.bestHeight).toBe(2);
+
+    // Connect valid post-IBD tip block 3 with deferred flush.
+    const tip2 = blocks[1]!;
+    const blk3 = mineRegtestBlock(getBlockHash(tip2.header), tip2.header.timestamp + 600, 3);
+    const hash3 = getBlockHash(blk3.header);
+    await headerSync.processHeaders([blk3.header], peerA as any);
+    await bs.handleBlock(peerA as any, blk3);
+    expect(chainState.getBestBlock().height).toBe(3);
+    expect((await db.getChainState())?.bestHeight).toBe(2);
+
+    // Craft block 4 with wrong BIP-34 coinbase height (999 instead of 4) so
+    // validateBlock rejects it BEFORE beginBlockTx() / coreConnectBlockChecks.
+    const badCb4 = createCoinbaseTx(999, 1);
+    const badMerkle = computeMerkleRoot([getTxId(badCb4)]);
+    const target = compactToBigInt(REGTEST.powLimitBits);
+    let badHeader4!: BlockHeader;
+    for (let nonce = 0; nonce < 2_000_000; nonce++) {
+      const h: BlockHeader = {
+        version: 4,
+        prevBlock: hash3,
+        merkleRoot: badMerkle,
+        timestamp: blk3.header.timestamp + 600,
+        bits: REGTEST.powLimitBits,
+        nonce,
+      };
+      if (BigInt("0x" + Buffer.from(getBlockHash(h)).reverse().toString("hex")) <= target) {
+        badHeader4 = h;
+        break;
+      }
+    }
+    const blk4Bad: Block = { header: badHeader4, transactions: [badCb4] };
+    await headerSync.processHeaders([blk4Bad.header], peerA as any);
+    await bs.handleBlock(peerA as any, blk4Bad);
+
+    // Unflushed block 3 must remain completely intact (UTXO, staged height, chainState).
+    expect(chainState.getBestBlock().height).toBe(3);
+    expect(chainState.getBestBlock().hash.equals(hash3)).toBe(true);
+    expect((await db.getBlockHashByHeight(3))?.equals(hash3)).toBe(true);
+    expect(
+      await bs.getUTXOManager().hasUTXOAsync({ txid: getTxId(blk3.transactions[0]!), vout: 0 })
+    ).toBe(true);
+
+    // Subsequent valid block 4 must connect cleanly on top of 3 without triggering a bogus reorg.
+    const blk4Good = mineRegtestBlock(hash3, blk3.header.timestamp + 601, 4);
+    await headerSync.processHeaders([blk4Good.header], peerA as any);
+    await bs.handleBlock(peerA as any, blk4Good);
+    expect(chainState.getBestBlock().height).toBe(4);
+
+    await bs.stop();
+    expect((await db.getChainState())?.bestHeight).toBe(4);
+  });
+
+  test("Pattern D staged metadata: non-flush putBlockIndex does not leak staged statusBits or dataPos ahead of coins flush", async () => {
+    const blocks = buildChain(3);
+    const peerA = createMockPeer("10.0.11.1", 8333, 2);
+    const pm = createMockPeerManager([peerA]);
+
+    await headerSync.processHeaders([blocks[0]!.header, blocks[1]!.header], peerA as any);
+    const bs = new BlockSync(db, REGTEST, headerSync, pm as any, chainState);
+    await bs.start();
+    await bs.handleBlock(peerA as any, blocks[0]!);
+    await bs.handleBlock(peerA as any, blocks[1]!);
+    expect(bs.isIBDComplete()).toBe(true);
+
+    // Connect post-IBD tip block 3 with deferred flush (staged in ChainDB).
+    const blk3 = blocks[2]!;
+    const hash3 = getBlockHash(blk3.header);
+    await headerSync.processHeaders([blk3.header], peerA as any);
+    await bs.handleBlock(peerA as any, blk3);
+    expect((await db.getChainState())?.bestHeight).toBe(2);
+
+    // getBlockIndex overlays staged TXS_VALID (4) | HAVE_DATA (8) | HAVE_UNDO (16) and dataPos=1.
+    const overlaid = await db.getBlockIndex(hash3);
+    expect(overlaid).not.toBeNull();
+    expect((overlaid!.status & (4 | 8 | 16)) === (4 | 8 | 16)).toBe(true);
+    expect(overlaid!.dataPos).toBe(1);
+
+    // Simulate a non-flush read-modify-write via putBlockIndex.
+    await db.putBlockIndex(hash3, overlaid!);
+
+    // Raw LevelDB record on disk must NOT have persisted staged TXS_VALID/HAVE_DATA/HAVE_UNDO or dataPos=1!
+    const rawKey = Buffer.concat([Buffer.from([DBPrefix.BLOCK_INDEX]), hash3]);
+    const rawVal: Buffer = await (db as any).db.get(rawKey);
+    // BlockIndex layout: height(4) + header(80) + nTx(4) + status(4) + dataPos(4)
+    const rawNTx = rawVal.readUInt32LE(84);
+    const rawStatus = rawVal.readUInt32LE(88);
+    const rawDataPos = rawVal.readUInt32LE(92);
+    expect(rawNTx).toBe(0);
+    expect(rawStatus & (4 | 8 | 16)).toBe(0);
+    expect(rawDataPos).toBe(0);
+
+    // Clean shutdown flushes coins + staged metadata + CHAIN_STATE atomically.
+    await bs.stop();
+    const durableVal: Buffer = await (db as any).db.get(rawKey);
+    expect(durableVal.readUInt32LE(84)).toBe(blk3.transactions.length);
+    expect(durableVal.readUInt32LE(88) & (4 | 8 | 16)).toBe(4 | 8 | 16);
+    expect(durableVal.readUInt32LE(92)).toBe(1);
+  });
+
+  test("BIP-152 unsolicited blocktxn: ignores unsolicited or duplicate blocktxn without issuing full-block getdata", async () => {
+    const blocks = buildChain(3);
+    const peerA = createMockPeer("10.0.12.1", 8333, 3, { providesCmpctBlocks: true });
+    const pm = createMockPeerManager([peerA]);
+
+    await headerSync.processHeaders([blocks[0]!.header, blocks[1]!.header], peerA as any);
+    const bs = new BlockSync(db, REGTEST, headerSync, pm as any, chainState);
+    await bs.start();
+    await bs.handleBlock(peerA as any, blocks[0]!);
+    await bs.handleBlock(peerA as any, blocks[1]!);
+    expect(bs.isIBDComplete()).toBe(true);
+
+    peerA.sentMessages = [];
+
+    // Emit unsolicited blocktxn for already-connected block 2 (no getblocktxn was ever sent).
+    pm.emit("blocktxn", peerA, {
+      type: "blocktxn",
+      payload: {
+        blockHash: getBlockHash(blocks[1]!.header),
+        transactions: [],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(getSentFullBlockGetDataHashes(peerA).length).toBe(0);
+    expect(bs.getState().pendingBlocks.size).toBe(0);
+
+    await bs.stop();
+  });
 });

@@ -841,6 +841,13 @@ export class CompactBlockManager {
   }
 
   /**
+   * Whether we have an active pending partial block awaiting blocktxn from peerId.
+   */
+  hasPendingBlockTxn(peerId: string, blockHashHex: string): boolean {
+    return this.peerStates.get(peerId)?.pendingBlockTxn.has(blockHashHex) ?? false;
+  }
+
+  /**
    * Clear a pending partial block entry (e.g., once fully reconstructed from mempool).
    */
   clearPendingBlockTxn(peerId: string, blockHashHex: string): void {
