@@ -910,6 +910,8 @@ export interface MempoolEntry {
   tx: Transaction;
   /** The transaction ID (hash of non-witness serialization). */
   txid: Buffer;
+  /** Cached witness transaction ID (computed once on admission for O(1) BIP-152 reconstruction). */
+  wtxid?: Buffer;
   /** Transaction fee in satoshis. */
   fee: bigint;
   /** Fee rate in satoshis per virtual byte. */
@@ -4000,7 +4002,12 @@ export class Mempool {
    * Computes the wtxid once, on admission, instead of once per announcement.
    */
   private indexWtxid(txidHex: string, tx: Transaction): void {
-    const wtxidHex = getWTxId(tx).toString("hex");
+    const wtxid = getWTxId(tx);
+    const wtxidHex = wtxid.toString("hex");
+    const entry = this.entries.get(txidHex);
+    if (entry) {
+      entry.wtxid = wtxid;
+    }
     // Re-indexing the SAME txid with a DIFFERENT witness (witness malleation
     // produces an identical txid but a different wtxid) must retire the old
     // wtxid key, or `wtxidIndex[oldWtxid] -> txidHex` survives as a stale
@@ -4041,6 +4048,14 @@ export class Mempool {
    */
   getAllTxids(): Buffer[] {
     return Array.from(this.entries.keys()).map((hex) => Buffer.from(hex, "hex"));
+  }
+
+  /**
+   * Iterate over all entries in the mempool without allocating a copy.
+   * Used by BIP-152 compact block reconstruction (PartiallyDownloadedBlock.fillFromMempool).
+   */
+  getAllEntries(): Iterable<MempoolEntry> {
+    return this.entries.values();
   }
 
   // ==========================================================================

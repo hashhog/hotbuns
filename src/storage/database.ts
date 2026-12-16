@@ -440,6 +440,8 @@ interface StagedConnect {
   height: number;
   hash: Buffer;
   nTx: number;
+  statusBits?: number;
+  dataPos?: number;
   seq: number;
 }
 
@@ -732,9 +734,11 @@ export class ChainDB {
       return null;
     }
     const record = deserializeBlockIndex(value);
-    if (record.nTx === 0) {
-      const staged = this.stagedNTx.get(hash.toString('hex'));
-      if (staged) record.nTx = staged.nTx;
+    const staged = this.stagedNTx.get(hash.toString('hex'));
+    if (staged) {
+      if (record.nTx === 0) record.nTx = staged.nTx;
+      if (staged.statusBits) record.status |= staged.statusBits;
+      if (staged.dataPos && record.dataPos === 0) record.dataPos = staged.dataPos;
     }
     return record;
   }
@@ -742,17 +746,33 @@ export class ChainDB {
   /**
    * Record an active-chain connect without writing it: the height -> hash
    * entry and the block's nTx (what {@link putBlockHashByHeight} and
-   * {@link updateBlockIndexNTx} wrote per block before). They reach disk with
+   * {@link updateBlockIndexNTx} wrote per block before), plus optional
+   * connected status bits / dataPos. They reach disk with
    * the next flush of `owner` (the CoinsViewDB whose coins reflect this
    * block), atomically with those coins and CHAIN_STATE. See
    * {@link stagedHeights}. A connect staged earlier at this height (a block
    * since disconnected) is replaced, nTx included.
    */
-  stageConnectedBlock(owner: object, height: number, hash: Buffer, nTx: number): void {
+  stageConnectedBlock(
+    owner: object,
+    height: number,
+    hash: Buffer,
+    nTx: number,
+    statusBits?: number,
+    dataPos?: number
+  ): void {
     this.dropStagedHeight(height, Number.POSITIVE_INFINITY, null);
-    const entry: StagedConnect = { owner, height, hash, nTx, seq: ++this.stagedSeq };
+    const entry: StagedConnect = {
+      owner,
+      height,
+      hash,
+      nTx,
+      statusBits,
+      dataPos,
+      seq: ++this.stagedSeq,
+    };
     this.stagedHeights.set(height, entry);
-    if (nTx > 0) this.stagedNTx.set(hash.toString('hex'), entry);
+    if (nTx > 0 || statusBits || dataPos) this.stagedNTx.set(hash.toString('hex'), entry);
   }
 
   /** Number of connects staged and not yet flushed (tests, diagnostics). */
@@ -784,7 +804,7 @@ export class ChainDB {
     const s = this.stagedHeights.get(height);
     if (s && s.seq <= seq) {
       this.stagedHeights.delete(height);
-      if (now !== null && now.equals(s.hash) && s.nTx > 0) {
+      if (now !== null && now.equals(s.hash) && (s.nTx > 0 || s.statusBits || s.dataPos)) {
         this.stagedNTxOnly.set(height, s);
         return;
       }
@@ -810,10 +830,30 @@ export class ChainDB {
    */
   private async withDurableNTx(hash: Buffer, record: BlockIndexRecord): Promise<BlockIndexRecord> {
     const staged = this.stagedNTx.get(hash.toString('hex'));
-    if (!staged || record.nTx !== staged.nTx) return record;
+    if (!staged) return record;
+    const maybeOverlaid =
+      record.nTx === staged.nTx ||
+      (staged.statusBits !== undefined && (record.status & staged.statusBits) !== 0) ||
+      (staged.dataPos !== undefined && record.dataPos === staged.dataPos);
+    if (!maybeOverlaid) return record;
     const durable = await this.db.get(makeKey(DBPrefix.BLOCK_INDEX, hash));
-    const durableNTx = durable === undefined ? 0 : deserializeBlockIndex(durable).nTx;
-    return durableNTx === record.nTx ? record : { ...record, nTx: durableNTx };
+    const durableRec = durable === undefined ? null : deserializeBlockIndex(durable);
+    const durableNTx = durableRec?.nTx ?? 0;
+    const durableStatus = durableRec?.status ?? 0;
+    const nextNTx = record.nTx === staged.nTx ? durableNTx : record.nTx;
+    const nextStatus =
+      staged.statusBits !== undefined
+        ? (record.status & ~staged.statusBits) | (durableStatus & staged.statusBits)
+        : record.status;
+    const nextDataPos =
+      staged.dataPos && record.dataPos === staged.dataPos
+        ? (durableRec?.dataPos ?? 0)
+        : record.dataPos;
+    return nextNTx === record.nTx &&
+      nextStatus === record.status &&
+      nextDataPos === record.dataPos
+      ? record
+      : { ...record, nTx: nextNTx, status: nextStatus, dataPos: nextDataPos };
   }
 
   private withHeightIndexLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -871,9 +911,12 @@ export class ChainDB {
       const written = mine.filter(
         (s) => !overwritten.has(s.height) && this.stagedHeights.get(s.height) === s
       );
-      // nTx of every block this view staged that the batch leaves at its height.
+      // nTx / status / dataPos of every block this view staged that the batch leaves at its height.
       const ntx = mine.filter(
-        (s) => names(s) && s.nTx > 0 && this.stagedNTx.get(s.hash.toString('hex')) === s
+        (s) =>
+          names(s) &&
+          (s.nTx > 0 || s.statusBits || s.dataPos) &&
+          this.stagedNTx.get(s.hash.toString('hex')) === s
       );
       for (const s of ntx) this.flushingNTx.add(s.hash.toString('hex'));
       try {
@@ -891,6 +934,22 @@ export class ChainDB {
             extraIndex.set(op.key.toString('hex'), i);
           }
         });
+        const applyStagedToRecord = (record: BlockIndexRecord, s: StagedConnect): boolean => {
+          let changed = false;
+          if (record.nTx === 0 && s.nTx > 0) {
+            record.nTx = s.nTx;
+            changed = true;
+          }
+          if (s.statusBits && (record.status & s.statusBits) !== s.statusBits) {
+            record.status |= s.statusBits;
+            changed = true;
+          }
+          if (s.dataPos && record.dataPos === 0) {
+            record.dataPos = s.dataPos;
+            changed = true;
+          }
+          return changed;
+        };
         const fromDisk: StagedConnect[] = [];
         for (const s of ntx) {
           const i = extraIndex.get(s.hash.toString('hex'));
@@ -899,8 +958,7 @@ export class ChainDB {
             continue;
           }
           const record = deserializeBlockIndex(extra[i]!.value!);
-          if (record.nTx !== 0) continue;
-          record.nTx = s.nTx;
+          if (!applyStagedToRecord(record, s)) continue;
           extra[i] = this.buildBlockIndexPutOp(s.hash, record);
         }
         const values = await Promise.all(
@@ -910,8 +968,7 @@ export class ChainDB {
           const value = values[i];
           if (value === undefined) continue;
           const record = deserializeBlockIndex(value);
-          if (record.nTx !== 0) continue;
-          record.nTx = fromDisk[i]!.nTx;
+          if (!applyStagedToRecord(record, fromDisk[i]!)) continue;
           stagedOps.push(this.buildBlockIndexPutOp(fromDisk[i]!.hash, record));
         }
         // Coins, then the staged metadata, then the caller's ops: for the
@@ -1204,7 +1261,9 @@ export class ChainDB {
   /** The LevelDB write behind {@link batch}. */
   private async writeBatchLocked(ops: BatchOperation[]): Promise<void> {
     const batch = this.db.batch();
-    for (const op of ops) {
+    const YIELD_CHUNK = 4096;
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
       const key = makeKey(op.prefix, op.key);
       if (op.type === 'put') {
         if (!op.value) {
@@ -1213,6 +1272,11 @@ export class ChainDB {
         batch.put(key, op.value);
       } else {
         batch.del(key);
+      }
+      // Keep event loop responsive during large (>4k op) UTXO flushes;
+      // atomicity is preserved because the single batch.write() commits all ops.
+      if (i > 0 && (i & (YIELD_CHUNK - 1)) === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
     }
     await batch.write();

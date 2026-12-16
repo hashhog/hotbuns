@@ -16993,6 +16993,7 @@ export class RPCServer {
         totalWork: tip.chainWork,
       }),
     ]);
+    this.blockSync?.noteFlushedHeight?.(tip.height);
   }
 
   /**
@@ -17380,81 +17381,99 @@ export class RPCServer {
       needles.set(spk.toString("hex"), spk);
     }
 
-    const bestBlock = this.chainState.getBestBlock();
-    const bestBlockHashHex = Buffer.from(bestBlock.hash).reverse().toString("hex");
+    const scanUtxo =
+      this.blockSync?.getUTXOManager?.() ??
+      (typeof this.chainState.getUTXOManager === "function"
+        ? this.chainState.getUTXOManager()
+        : undefined);
 
-    // Iterate the full UTXO set. Mirrors the LevelDB iteration in
-    // computeUTXOSetHash (chain/snapshot.ts): prefix-scan the 0x75 ('u')
-    // keyspace, key = prefix(1) + txid(32) + vout(4 LE), value = serialized
-    // UTXOEntry (height u32 LE, coinbase u8, amount u64 LE, scriptPubKey
-    // varbytes).
-    const utxoPrefix = Buffer.from([DBPrefix.UTXO]);
-    const iterator = (this.db as unknown as { db: { iterator(opts: unknown): AsyncIterable<[Buffer, Buffer]> & { close(): Promise<void> } } }).db.iterator({
-      gte: utxoPrefix,
-      lt: Buffer.from([DBPrefix.UTXO + 1]),
-    });
-
-    const unspents: Array<Record<string, unknown>> = [];
-    let totalAmount = 0n;
-    let count = 0n;
-
+    // Serialize against BlockSync connects (matching gettxoutsetinfo /
+    // dumptxoutset) so forceFlushChainstateToDisk never snapshots a half-applied
+    // ConnectBlock UTXO cache alongside the previous chainState tip (Pattern D).
+    await this.blockSync?.beginExclusiveChainOp?.();
     try {
-      for await (const [key, value] of iterator) {
-        if (key.length !== 37) continue;
-        count++;
-
-        const reader = new BufferReader(value);
-        const height = reader.readUInt32LE();
-        const coinbase = reader.readUInt8() === 1;
-        const amount = reader.readUInt64LE();
-        const scriptPubKey = reader.readVarBytes();
-
-        const match = needles.get(scriptPubKey.toString("hex"));
-        if (!match) continue;
-
-        // Key buffer may be reused by the iterator; copy out the txid.
-        const txidInternal = Buffer.from(key.subarray(1, 33));
-        const vout = key.readUInt32LE(33);
-        totalAmount += amount;
-
-        // Core (rpc/blockchain.cpp:2455-2464) emits, per matched unspent:
-        // txid, vout, scriptPubKey, desc, amount, coinbase, height, blockhash,
-        // confirmations — in THAT order.
-        //   desc          = InferDescriptor(script)->ToString() of the matched
-        //                   script (checksummed); buildScriptPubKeyObj derives
-        //                   the same inferred descriptor from the scriptPubKey.
-        //   blockhash     = GetBlockHash of the coin's block (big-endian DISPLAY
-        //                   hex). getBlockHashByHeight returns internal byte
-        //                   order, so reverse for display (same as txid above).
-        //   confirmations = active tip height - coin height + 1.
-        const desc = buildScriptPubKeyObj(scriptPubKey, this.getNetworkType()).desc;
-        const blockHashBuf = await this.db.getBlockHashByHeight(height);
-        unspents.push({
-          txid: Buffer.from(txidInternal).reverse().toString("hex"),
-          vout,
-          scriptPubKey: scriptPubKey.toString("hex"),
-          desc,
-          amount: formatBtcAmount(amount),
-          coinbase,
-          height,
-          blockhash: blockHashBuf
-            ? Buffer.from(blockHashBuf).reverse().toString("hex")
-            : undefined,
-          confirmations: bestBlock.height - height + 1,
-        });
+      if ((scanUtxo?.getDirtyCount?.() ?? 0) > 0) {
+        await this.forceFlushChainstateToDisk();
       }
-    } finally {
-      await iterator.close();
-    }
 
-    return {
-      success: true,
-      txouts: Number(count),
-      height: bestBlock.height,
-      bestblock: bestBlockHashHex,
-      unspents,
-      total_amount: formatBtcAmount(totalAmount),
-    };
+      const bestBlock = this.chainState.getBestBlock();
+      const bestBlockHashHex = Buffer.from(bestBlock.hash).reverse().toString("hex");
+
+      // Iterate the full UTXO set. Mirrors the LevelDB iteration in
+      // computeUTXOSetHash (chain/snapshot.ts): prefix-scan the 0x75 ('u')
+      // keyspace, key = prefix(1) + txid(32) + vout(4 LE), value = serialized
+      // UTXOEntry (height u32 LE, coinbase u8, amount u64 LE, scriptPubKey
+      // varbytes).
+      const utxoPrefix = Buffer.from([DBPrefix.UTXO]);
+      const iterator = (this.db as unknown as { db: { iterator(opts: unknown): AsyncIterable<[Buffer, Buffer]> & { close(): Promise<void> } } }).db.iterator({
+        gte: utxoPrefix,
+        lt: Buffer.from([DBPrefix.UTXO + 1]),
+      });
+
+      const unspents: Array<Record<string, unknown>> = [];
+      let totalAmount = 0n;
+      let count = 0n;
+
+      try {
+        for await (const [key, value] of iterator) {
+          if (key.length !== 37) continue;
+          count++;
+
+          const reader = new BufferReader(value);
+          const height = reader.readUInt32LE();
+          const coinbase = reader.readUInt8() === 1;
+          const amount = reader.readUInt64LE();
+          const scriptPubKey = reader.readVarBytes();
+
+          const match = needles.get(scriptPubKey.toString("hex"));
+          if (!match) continue;
+
+          // Key buffer may be reused by the iterator; copy out the txid.
+          const txidInternal = Buffer.from(key.subarray(1, 33));
+          const vout = key.readUInt32LE(33);
+          totalAmount += amount;
+
+          // Core (rpc/blockchain.cpp:2455-2464) emits, per matched unspent:
+          // txid, vout, scriptPubKey, desc, amount, coinbase, height, blockhash,
+          // confirmations — in THAT order.
+          //   desc          = InferDescriptor(script)->ToString() of the matched
+          //                   script (checksummed); buildScriptPubKeyObj derives
+          //                   the same inferred descriptor from the scriptPubKey.
+          //   blockhash     = GetBlockHash of the coin's block (big-endian DISPLAY
+          //                   hex). getBlockHashByHeight returns internal byte
+          //                   order, so reverse for display (same as txid above).
+          //   confirmations = active tip height - coin height + 1.
+          const desc = buildScriptPubKeyObj(scriptPubKey, this.getNetworkType()).desc;
+          const blockHashBuf = await this.db.getBlockHashByHeight(height);
+          unspents.push({
+            txid: Buffer.from(txidInternal).reverse().toString("hex"),
+            vout,
+            scriptPubKey: scriptPubKey.toString("hex"),
+            desc,
+            amount: formatBtcAmount(amount),
+            coinbase,
+            height,
+            blockhash: blockHashBuf
+              ? Buffer.from(blockHashBuf).reverse().toString("hex")
+              : undefined,
+            confirmations: bestBlock.height - height + 1,
+          });
+        }
+      } finally {
+        await iterator.close();
+      }
+
+      return {
+        success: true,
+        txouts: Number(count),
+        height: bestBlock.height,
+        bestblock: bestBlockHashHex,
+        unspents,
+        total_amount: formatBtcAmount(totalAmount),
+      };
+    } finally {
+      this.blockSync?.endExclusiveChainOp?.();
+    }
   }
 
   /**

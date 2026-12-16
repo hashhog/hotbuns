@@ -170,6 +170,9 @@ export class HeaderSync {
   /** Callbacks invoked after headers are successfully processed. */
   private headersProcessedCallbacks: Array<(newTipHeight: number) => void>;
 
+  /** Callbacks invoked when a peer announces an already-known header (for prompt tip hedging). */
+  private peerHeaderAnnouncedCallbacks: Array<(peer: Peer, height: number) => void> = [];
+
   /**
    * Source of the ACTIVE (fully validated) chain tip, used by
    * {@link getAntiDoSWorkThreshold}. Core measures the near-tip buffer from
@@ -244,6 +247,14 @@ export class HeaderSync {
    */
   onHeadersProcessed(callback: (newTipHeight: number) => void): void {
     this.headersProcessedCallbacks.push(callback);
+  }
+
+  /**
+   * Register a callback invoked when a peer announces an already-known header
+   * (updating its bestKnownHeight without moving our bestHeader).
+   */
+  onPeerHeaderAnnounced(callback: (peer: Peer, height: number) => void): void {
+    this.peerHeaderAnnouncedCallbacks.push(callback);
   }
 
   /**
@@ -509,7 +520,16 @@ export class HeaderSync {
         if (this.noteCandidateWork(existing)) pointerMoved = true;
         // Already-known header this peer announced: Core UpdateBlockAvailability
         // still sets pindexBestKnownBlock (nSyncHeight / synced_headers).
-        fromPeer?.updateSyncedHeaders?.(existing.height);
+        if (fromPeer) {
+          fromPeer.updateSyncedHeaders?.(existing.height);
+          for (const cb of this.peerHeaderAnnouncedCallbacks) {
+            try {
+              cb(fromPeer, existing.height);
+            } catch {
+              // Ignore callback errors
+            }
+          }
+        }
         continue;
       }
 
