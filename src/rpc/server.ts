@@ -16993,6 +16993,7 @@ export class RPCServer {
         totalWork: tip.chainWork,
       }),
     ]);
+    this.blockSync?.noteFlushedHeight?.(tip.height);
   }
 
   /**
@@ -17378,6 +17379,15 @@ export class RPCServer {
       }
       const spk = this.scanObjectToScriptPubKey(desc);
       needles.set(spk.toString("hex"), spk);
+    }
+
+    const scanUtxo =
+      this.blockSync?.getUTXOManager?.() ??
+      (typeof this.chainState.getUTXOManager === "function"
+        ? this.chainState.getUTXOManager()
+        : undefined);
+    if ((scanUtxo?.getDirtyCount?.() ?? 0) > 0) {
+      await this.forceFlushChainstateToDisk();
     }
 
     const bestBlock = this.chainState.getBestBlock();

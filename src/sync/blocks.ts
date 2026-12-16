@@ -52,12 +52,19 @@ import {
   snapshotMemory,
 } from "../chain/memory_snapshot.js";
 import {
+  CompactBlockManager,
+  COMPACT_BLOCK_VERSION_2,
+  MAX_HIGH_BANDWIDTH_PEERS,
   MAX_CMPCTBLOCK_DEPTH,
   MAX_BLOCKTXN_DEPTH,
   createCompactBlockFromBlock,
   createBlockTxnResponse,
 } from "../p2p/compact_blocks.js";
-import type { GetBlockTxnPayload } from "../p2p/messages.js";
+import type {
+  BlockTxnPayload,
+  CmpctBlockPayload,
+  GetBlockTxnPayload,
+} from "../p2p/messages.js";
 import { randomBytes } from "node:crypto";
 
 /**
@@ -349,6 +356,22 @@ const BASE_STALL_TIMEOUT = 120000;
  *  stalling peer causes >120s tip-follow stalls (DONE Cell 1b(a)). */
 const TIP_BLOCK_STALL_TIMEOUT = 15_000;
 
+/** Delay (milliseconds) before hedging an undelivered post-IBD tip block to a
+ *  second announcing peer so a single slow peer cannot push tip-follow median
+ *  latency above 10 s (DONE Cell 1b(a)). */
+const TIP_BLOCK_HEDGE_DELAY_MS = 1_500;
+
+/** Maximum extra peers hedged per post-IBD tip block before stall timeout. */
+const MAX_TIP_BLOCK_HEDGES = 2;
+
+/** Maximum post-IBD tip blocks buffered in the in-memory UTXO cache before a
+ *  periodic atomic UTXO + CHAIN_STATE flush (~1 hour on mainnet). */
+const POST_IBD_FLUSH_BLOCKS = 6;
+
+/** Maximum wall time (ms) between periodic post-IBD UTXO + CHAIN_STATE flushes
+ *  (Core DATABASE_WRITE_INTERVAL = 1 hour). */
+const POST_IBD_FLUSH_INTERVAL_MS = 60 * 60 * 1000;
+
 /** Distance from bestHeader within which blocks use TIP_BLOCK_STALL_TIMEOUT. */
 const TIP_STALL_WINDOW = 8;
 
@@ -453,6 +476,10 @@ export interface PendingBlockRequest {
   timeout: number; // Current timeout for this request
   /** Timestamp of last duplicate request sent for this block. */
   lastDupAt?: number;
+  /** Peers that already received a post-IBD hedge request for this tip block. */
+  hedgedPeers?: Set<string>;
+  /** Timestamp of the most recent post-IBD hedge request. */
+  lastHedgeAt?: number;
 }
 
 /**
@@ -566,6 +593,20 @@ export class BlockSync {
   /** Timer for progress logging. */
   private logInterval: ReturnType<typeof setInterval> | null;
 
+  /** One-shot timer for post-IBD tip-block hedging (~1.5s). */
+  private tipHedgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** BIP-152 compact block negotiation & reconstruction manager. */
+  private compactBlockManager: CompactBlockManager = new CompactBlockManager();
+
+  /** Hashes currently being reconstructed from an incoming cmpctblock so
+   *  onHeadersProcessed doesn't fire a redundant full-block getdata before
+   *  reconstruction completes. */
+  private reconstructingCompactBlocks: Set<string> = new Set();
+
+  /** Timestamp of the last durable UTXO + CHAIN_STATE flush. */
+  private lastFlushTime: number = Date.now();
+
   /** Last time we force-polled peers for more headers after draining the
    *  known-header frontier. See the "header-sync idle catch-all" in
    *  handleStalled(). Rate-limits the forced getheaders. */
@@ -642,6 +683,11 @@ export class BlockSync {
   /** Gate 6: height of the last connect that threw a system fault. A second
    *  fault at the same height (after the view was rewound) latches AbortNode. */
   private systemFaultHeight = -1;
+
+  /** Set when connectBlock rolled back a non-reorg failed block's UTXO
+   *  mutations cleanly via utxoManager.rollbackBlockTx(), leaving earlier
+   *  valid unflushed blocks intact in the UTXO cache. */
+  private rolledBackFailedBlockTx: boolean = false;
 
   /** Reorg-deferral signal (Core AcceptBlock/ActivateBestChain parity). A
    *  heavier competing fork tip (e.g. B105) can reach `connectBlock` BEFORE its
@@ -1132,6 +1178,7 @@ export class BlockSync {
       clearInterval(this.logInterval);
       this.logInterval = null;
     }
+    this.clearTipHedgeTimer();
     console.error(
       `\n*** [SYNC-HALTED] Block sync stopped — ${reason} ***\n` +
         `The node has stopped advancing the chain to avoid a 100%-CPU retry\n` +
@@ -1158,7 +1205,17 @@ export class BlockSync {
     }
     if (height > this.lastFlushedHeight) {
       this.lastFlushedHeight = height;
+      this.lastFlushTime = Date.now();
     }
+  }
+
+  /** Record a durable UTXO + CHAIN_STATE flush performed by an external caller
+   *  (e.g. RPC forceFlushChainstateToDisk). */
+  noteFlushedHeight(height: number): void {
+    if (height > this.lastFlushedHeight) {
+      this.lastFlushedHeight = height;
+    }
+    this.lastFlushTime = Date.now();
   }
 
   /** RPC chain writers waiting for the chain lock (see withChainLock). */
@@ -1513,6 +1570,7 @@ export class BlockSync {
 
     this.running = true;
     this.startTime = Date.now();
+    this.lastFlushTime = Date.now();
     this.blocksProcessed = 0;
 
     // Load chain state to determine starting point
@@ -1560,6 +1618,7 @@ export class BlockSync {
       clearInterval(this.logInterval);
       this.logInterval = null;
     }
+    this.clearTipHedgeTimer();
 
     // Core parity (validation.cpp ActivateBestChain + init.cpp Shutdown):
     // shutdown interrupts block connection BETWEEN blocks — the block being
@@ -1764,67 +1823,38 @@ export class BlockSync {
       }
     });
 
-    // BIP 152: Handle compact block messages
-    // Since we don't have a mempool, fall back to requesting the full block.
-    // Depth guard: ignore cmpctblocks for blocks deeper than MAX_CMPCTBLOCK_DEPTH=5
-    // from the tip — they are stale or orphan blocks not worth reconstructing.
-    // Core: net_processing.cpp MAX_CMPCTBLOCK_DEPTH = 5 (L2466).
+    // BIP 152: Handle compact block messages — reconstruct from mempool via
+    // CompactBlockManager (falling back to getblocktxn or full-block getdata
+    // only for missing txs / collisions).
     peerManager.onMessage("cmpctblock", (peer, msg) => {
       if (msg.type === "cmpctblock") {
-        const header = msg.payload.header;
-        const blockHash = getBlockHash(header);
-        const hashHex = blockHash.toString("hex");
-
-        // Compute depth below current tip.
-        const tipHeight = this.state.nextHeightToProcess - 1;
-        const headerEntry = this.headerSync.getHeader(blockHash);
-        // Known-invalid block: never fetch it again (Core BLOCK_CACHED_INVALID).
-        if (headerEntry?.status === "invalid") return;
-        if (headerEntry) {
-          peer.updateSyncedHeaders?.(headerEntry.height);
-        } else {
-          // Unknown tip header announced via cmpctblock: also ask for headers
-          // so BlockSync's tracked stall/disconnect recovery takes over if the
-          // fallback full-block getdata below is dropped or ignored.
-          this.headerSync.requestHeaders(peer, true);
-        }
-        const blockHeight = headerEntry?.height;
-        const depth = blockHeight !== undefined ? tipHeight - blockHeight : 0;
-
-        if (depth > MAX_CMPCTBLOCK_DEPTH) {
-          console.log(
-            `Ignoring cmpctblock from ${peer.host}:${peer.port} — ` +
-            `depth=${depth} exceeds MAX_CMPCTBLOCK_DEPTH=${MAX_CMPCTBLOCK_DEPTH} ` +
-            `(hash=${hashHex.slice(0, 16)})`
-          );
-          return;
-        }
-
-        console.log(
-          `Received cmpctblock from ${peer.host}:${peer.port}, ` +
-          `falling back to full block request (hash=${hashHex})`
-        );
-        // Request the full block via getdata since we can't reconstruct
-        // from compact block without a mempool (BUG-2/BUG-3 — CompactBlockManager
-        // dead helper; wiring it is out of scope for FIX-42).
-        const inv: InvVector = {
-          type: InvType.MSG_WITNESS_BLOCK,
-          hash: blockHash,
-        };
-        peer.send({
-          type: "getdata",
-          payload: { inventory: [inv] },
+        this.handleCompactBlock(peer, msg.payload).catch((err) => {
+          console.error(`Error handling cmpctblock from ${peer.host}:${peer.port}:`, err);
         });
       }
     });
 
-    // BIP 152: Handle sendcmpct — record peer's compact block preferences
+    // BIP 152: Handle sendcmpct — record peer's compact block preferences and
+    // promote eligible outbound peers to high-bandwidth mode post-IBD.
     peerManager.onMessage("sendcmpct", (peer, msg) => {
       if (msg.type === "sendcmpct") {
+        const peerKey = `${peer.host}:${peer.port}`;
+        this.compactBlockManager.handleSendCmpct(
+          peerKey,
+          msg.payload.enabled,
+          msg.payload.version
+        );
+        if (msg.payload.version === COMPACT_BLOCK_VERSION_2) {
+          peer.providesCmpctBlocks = true;
+          peer.requestedHbCmpctBlocks = msg.payload.enabled;
+        }
         console.log(
           `Peer ${peer.host}:${peer.port} supports compact blocks: ` +
           `version=${msg.payload.version}, announce=${msg.payload.enabled}`
         );
+        if (this.hasCompletedInitialSync) {
+          this.maybePromoteHighBandwidthPeers();
+        }
       }
     });
 
@@ -1839,13 +1869,21 @@ export class BlockSync {
       });
     });
 
-    // BIP 152: Handle blocktxn — response to our getblocktxn request
-    peerManager.onMessage("blocktxn", (_peer, _msg) => {
-      // We fall back to full block download, so we shouldn't receive these
+    // BIP 152: Handle blocktxn — complete compact block reconstruction and
+    // connect immediately without waiting for any scheduler tick.
+    peerManager.onMessage("blocktxn", (peer, msg) => {
+      if (msg.type === "blocktxn") {
+        this.handleBlockTxn(peer, msg.payload).catch((err) => {
+          console.error(`Error handling blocktxn from ${peer.host}:${peer.port}:`, err);
+        });
+      }
     });
 
-    // On new peer connection, request blocks if needed
+    // On new peer connection, request blocks if needed and fill HB compact slots.
     peerManager.onMessage("__connect__", (peer) => {
+      if (this.running && this.hasCompletedInitialSync) {
+        this.maybePromoteHighBandwidthPeers();
+      }
       if (this.running && !this.ibdComplete) {
         this.requestBlocks();
       }
@@ -1891,8 +1929,12 @@ export class BlockSync {
     peerManager.onMessage("__disconnect__", (peer) => {
       // Core FinalizeNode: a gone peer's unserved getdata is discarded.
       this.getDataQueues.delete(peer);
-      if (!this.running) return;
       const peerKey = `${peer.host}:${peer.port}`;
+      this.compactBlockManager.removePeer(peerKey);
+      if (!this.running) return;
+      if (this.hasCompletedInitialSync) {
+        this.maybePromoteHighBandwidthPeers();
+      }
       let cleared = 0;
       for (const [hashHex, pending] of this.state.pendingBlocks) {
         if (pending.peer === peerKey) {
@@ -1964,6 +2006,328 @@ export class BlockSync {
         this.requestBlocks();
       }
     });
+
+    this.headerSync.onPeerHeaderAnnounced((_peer, announcedHeight: number) => {
+      if (!this.running || !this.hasCompletedInitialSync) return;
+      if (announcedHeight >= this.state.nextHeightToProcess) {
+        this.maybeHedgeTipBlock();
+      }
+    });
+  }
+
+  /** Clear any armed post-IBD tip-block hedge timer. */
+  private clearTipHedgeTimer(): void {
+    if (this.tipHedgeTimer) {
+      clearTimeout(this.tipHedgeTimer);
+      this.tipHedgeTimer = null;
+    }
+  }
+
+  /** Whether a peer has negotiated BIP-152 compact blocks v2 (either via
+   *  Peer.handleMessage pre/post-verack or BlockSync's sendcmpct listener). */
+  private peerSupportsCompactV2(peer: Peer): boolean {
+    if (peer.providesCmpctBlocks) return true;
+    const peerKey = `${peer.host}:${peer.port}`;
+    return this.compactBlockManager.getState(peerKey).peerVersion === COMPACT_BLOCK_VERSION_2;
+  }
+
+  /**
+   * Promote up to MAX_HIGH_BANDWIDTH_PEERS (3) connected outbound peers to
+   * BIP-152 high-bandwidth mode by sending `sendcmpct(enabled=true, version=2)`.
+   * High-bandwidth peers push `cmpctblock` immediately upon mining/receiving a
+   * new tip block without waiting for a `headers`/`inv` -> `getdata` RTT.
+   */
+  private maybePromoteHighBandwidthPeers(): void {
+    if (!this.running || !this.hasCompletedInitialSync || !this.peerManager) {
+      return;
+    }
+    if (this.compactBlockManager.getHighBandwidthPeerCount() >= MAX_HIGH_BANDWIDTH_PEERS) {
+      return;
+    }
+    const candidates = this.getBlockDownloadPeers().filter((p) => {
+      if (p.connType === "inbound") return false;
+      if (!this.peerSupportsCompactV2(p)) return false;
+      const pk = `${p.host}:${p.port}`;
+      return !this.compactBlockManager.isHighBandwidthPeer(pk);
+    });
+    for (const peer of candidates) {
+      if (this.compactBlockManager.getHighBandwidthPeerCount() >= MAX_HIGH_BANDWIDTH_PEERS) {
+        break;
+      }
+      const peerKey = `${peer.host}:${peer.port}`;
+      const ok = peer.send({
+        type: "sendcmpct",
+        payload: { enabled: true, version: COMPACT_BLOCK_VERSION_2 },
+      });
+      if (ok) {
+        this.compactBlockManager.sentSendCmpct(peerKey, true);
+      }
+    }
+  }
+
+  /** Arm a one-shot timer to hedge an undelivered post-IBD tip block after
+   *  TIP_BLOCK_HEDGE_DELAY_MS (~1.5s). */
+  private scheduleTipBlockHedge(requestedAt: number): void {
+    if (!this.running || !this.hasCompletedInitialSync) return;
+    const delay = Math.max(0, TIP_BLOCK_HEDGE_DELAY_MS - (Date.now() - requestedAt));
+    this.clearTipHedgeTimer();
+    this.tipHedgeTimer = setTimeout(() => {
+      this.tipHedgeTimer = null;
+      this.maybeHedgeTipBlock();
+    }, delay);
+    (this.tipHedgeTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Hedge an undelivered post-IBD tip block to a second announcing peer once
+   * TIP_BLOCK_HEDGE_DELAY_MS has elapsed since initial request.
+   */
+  private maybeHedgeTipBlock(): void {
+    if (
+      !this.running ||
+      !this.hasCompletedInitialSync ||
+      !this.peerManager ||
+      this.syncHalted !== null
+    ) {
+      return;
+    }
+    const critEntry = this.headerSync.getHeaderByHeight(this.state.nextHeightToProcess);
+    if (!critEntry) return;
+    const critHashHex = critEntry.hash.toString("hex");
+    if (this.state.downloadedBlocks.has(critHashHex)) return;
+    const pending = this.state.pendingBlocks.get(critHashHex);
+    if (!pending) return;
+
+    const now = Date.now();
+    const age = now - pending.requestedAt;
+    if (age < TIP_BLOCK_HEDGE_DELAY_MS) {
+      this.scheduleTipBlockHedge(pending.requestedAt);
+      return;
+    }
+    if (!pending.hedgedPeers) {
+      pending.hedgedPeers = new Set();
+    }
+    if (pending.hedgedPeers.size >= MAX_TIP_BLOCK_HEDGES) return;
+    if (pending.lastHedgeAt !== undefined && now - pending.lastHedgeAt < TIP_BLOCK_HEDGE_DELAY_MS) {
+      return;
+    }
+
+    const candidates = this.getBlockDownloadPeers()
+      .filter((p) => {
+        const pk = `${p.host}:${p.port}`;
+        if (pk === pending.peer || pending.hedgedPeers!.has(pk)) return false;
+        const pi = this.peerInFlight.get(pk);
+        if (pi && (pi.stallTimeout >= MAX_STALL_TIMEOUT || pi.cooldownUntil > now)) {
+          return false;
+        }
+        return typeof p.bestKnownHeight === "number" && p.bestKnownHeight >= pending.height;
+      })
+      .sort((a, b) => {
+        const aOut = a.connType === "inbound" ? 1 : 0;
+        const bOut = b.connType === "inbound" ? 1 : 0;
+        if (aOut !== bOut) return aOut - bOut;
+        const aInfo = this.peerInFlight.get(`${a.host}:${a.port}`);
+        const bInfo = this.peerInFlight.get(`${b.host}:${b.port}`);
+        return (aInfo?.stallTimeout ?? BASE_STALL_TIMEOUT) - (bInfo?.stallTimeout ?? BASE_STALL_TIMEOUT);
+      });
+
+    const hedgePeer = candidates[0];
+    if (!hedgePeer) return;
+
+    const hedgeKey = `${hedgePeer.host}:${hedgePeer.port}`;
+    pending.hedgedPeers.add(hedgeKey);
+    pending.lastHedgeAt = now;
+    // Hedge always asks for MSG_WITNESS_BLOCK directly so we race full-block
+    // delivery against any slow peer or compact-block round-trip.
+    this.sendGetData(hedgePeer, [critEntry.hash], false);
+    if (pending.hedgedPeers.size < MAX_TIP_BLOCK_HEDGES) {
+      this.scheduleTipBlockHedge(now);
+    }
+  }
+
+  /** Fallback to a tracked full-block getdata when compact block reconstruction
+   *  fails (e.g., short-ID collision or malformed partial block). */
+  private fallbackFullBlockFromCompact(
+    peer: Peer,
+    blockHash: Buffer,
+    hashHex: string,
+    height: number
+  ): void {
+    const peerKey = `${peer.host}:${peer.port}`;
+    if (!this.state.pendingBlocks.has(hashHex) && !this.state.downloadedBlocks.has(hashHex)) {
+      let peerInfo = this.peerInFlight.get(peerKey);
+      if (!peerInfo) {
+        peerInfo = {
+          count: 0,
+          lastResponse: 0,
+          stallTimeout: BASE_STALL_TIMEOUT,
+          blocksDelivered: 0,
+          cooldownUntil: 0,
+        };
+        this.peerInFlight.set(peerKey, peerInfo);
+      }
+      const now = Date.now();
+      this.state.pendingBlocks.set(hashHex, {
+        height,
+        peer: peerKey,
+        requestedAt: now,
+        timeout: TIP_BLOCK_STALL_TIMEOUT,
+      });
+      peerInfo.count++;
+      if (height === this.state.nextHeightToProcess && this.hasCompletedInitialSync) {
+        this.scheduleTipBlockHedge(now);
+      }
+    }
+    this.sendGetData(peer, [blockHash], false);
+  }
+
+  /**
+   * Handle an incoming BIP-152 cmpctblock message: accept the embedded header,
+   * reconstruct from Mempool in O(|mempool|) SipHash lookups, and connect
+   * immediately (or request only missing txs via getblocktxn).
+   */
+  private async handleCompactBlock(peer: Peer, payload: CmpctBlockPayload): Promise<void> {
+    const header = payload.header;
+    const blockHash = getBlockHash(header);
+    const hashHex = blockHash.toString("hex");
+    const peerKey = `${peer.host}:${peer.port}`;
+
+    if (this.state.downloadedBlocks.has(hashHex)) {
+      return;
+    }
+
+    this.reconstructingCompactBlocks.add(hashHex);
+    try {
+      let headerEntry = this.headerSync.getHeader(blockHash);
+      // Known-invalid block: never fetch or reconstruct again (Core BLOCK_CACHED_INVALID).
+      if (headerEntry?.status === "invalid") return;
+
+      if (!headerEntry) {
+        const parentEntry = this.headerSync.getHeader(header.prevBlock);
+        if (parentEntry) {
+          const claimed = parentEntry.chainWork + this.headerSync.getHeaderWork(header.bits);
+          const minPowChecked = claimed >= this.headerSync.getAntiDoSWorkThreshold();
+          await this.headerSync.processHeaders([header], peer, minPowChecked);
+          headerEntry = this.headerSync.getHeader(blockHash);
+          if (!headerEntry) {
+            if (minPowChecked) {
+              peer.misbehaving(100, "block-invalid-header");
+            }
+            return;
+          }
+        } else {
+          // Unknown parent: ask for headers so BlockSync takes over normally.
+          this.headerSync.requestHeaders(peer, true);
+          return;
+        }
+      }
+
+      peer.updateSyncedHeaders?.(headerEntry.height);
+
+      // Already connected on the active chain: nothing to reconstruct.
+      if (
+        headerEntry.height < this.state.nextHeightToProcess &&
+        this.isAncestorOfActiveTip(blockHash, headerEntry.height)
+      ) {
+        return;
+      }
+
+      const tipHeight = this.state.nextHeightToProcess - 1;
+      const depth = tipHeight - headerEntry.height;
+      if (depth > MAX_CMPCTBLOCK_DEPTH) {
+        console.log(
+          `Ignoring cmpctblock from ${peer.host}:${peer.port} — ` +
+          `depth=${depth} exceeds MAX_CMPCTBLOCK_DEPTH=${MAX_CMPCTBLOCK_DEPTH} ` +
+          `(hash=${hashHex.slice(0, 16)})`
+        );
+        return;
+      }
+
+      const partial = this.compactBlockManager.startBlockReconstruction(
+        payload,
+        hashHex,
+        peerKey,
+        Math.max(0, depth)
+      );
+      if (!partial) {
+        this.fallbackFullBlockFromCompact(peer, blockHash, hashHex, headerEntry.height);
+        return;
+      }
+
+      const mempoolView = this.mempool ?? {
+        getTransaction: () => null,
+        getAllEntries: () => [],
+      };
+      const missing = this.compactBlockManager.tryFillFromMempool(partial, mempoolView);
+
+      if (missing.length === 0) {
+        this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
+        const segwitActive = headerEntry.height >= this.params.segwitHeight;
+        const reconstructed = partial.getBlock(segwitActive);
+        if (reconstructed) {
+          // Release guard before handing off to handleBlock -> processOrderedBlocks.
+          this.reconstructingCompactBlocks.delete(hashHex);
+          await this.handleBlock(peer, reconstructed);
+          return;
+        }
+        // Short-ID collision failed merkle/witness validation: fetch full block.
+        this.fallbackFullBlockFromCompact(peer, blockHash, hashHex, headerEntry.height);
+        return;
+      }
+
+      // Request only the missing transactions via getblocktxn, keeping the block
+      // tracked in pendingBlocks so stall/hedge/disconnect recovery still applies.
+      if (!this.state.pendingBlocks.has(hashHex)) {
+        let peerInfo = this.peerInFlight.get(peerKey);
+        if (!peerInfo) {
+          peerInfo = {
+            count: 0,
+            lastResponse: 0,
+            stallTimeout: BASE_STALL_TIMEOUT,
+            blocksDelivered: 0,
+            cooldownUntil: 0,
+          };
+          this.peerInFlight.set(peerKey, peerInfo);
+        }
+        const now = Date.now();
+        this.state.pendingBlocks.set(hashHex, {
+          height: headerEntry.height,
+          peer: peerKey,
+          requestedAt: now,
+          timeout: TIP_BLOCK_STALL_TIMEOUT,
+        });
+        peerInfo.count++;
+        peer.addBlockInFlight(hashHex);
+        if (headerEntry.height === this.state.nextHeightToProcess && this.hasCompletedInitialSync) {
+          this.scheduleTipBlockHedge(now);
+        }
+      }
+      const req = this.compactBlockManager.createGetBlockTxn(blockHash, missing);
+      if (!peer.send({ type: "getblocktxn", payload: req })) {
+        this.fallbackFullBlockFromCompact(peer, blockHash, hashHex, headerEntry.height);
+      }
+    } finally {
+      this.reconstructingCompactBlocks.delete(hashHex);
+    }
+  }
+
+  /**
+   * Handle an incoming BIP-152 blocktxn response: complete compact block
+   * reconstruction and immediately connect via handleBlock.
+   */
+  private async handleBlockTxn(peer: Peer, payload: BlockTxnPayload): Promise<void> {
+    const peerKey = `${peer.host}:${peer.port}`;
+    const hashHex = payload.blockHash.toString("hex");
+    const headerEntry = this.headerSync.getHeader(payload.blockHash);
+    const segwitActive = headerEntry ? headerEntry.height >= this.params.segwitHeight : true;
+    const block = this.compactBlockManager.handleBlockTxn(peerKey, payload, segwitActive);
+    if (block) {
+      await this.handleBlock(peer, block);
+      return;
+    }
+    if (headerEntry && !this.state.downloadedBlocks.has(hashHex)) {
+      this.fallbackFullBlockFromCompact(peer, payload.blockHash, hashHex, headerEntry.height);
+    }
   }
 
   /**
@@ -2071,6 +2435,10 @@ export class BlockSync {
 
     // Remove from pending
     this.state.pendingBlocks.delete(hashHex);
+    this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
+    if (pending.height === this.state.nextHeightToProcess) {
+      this.clearTipHedgeTimer();
+    }
     peer.removeBlockInFlight(hashHex);
     // Clear any raced/duplicate in-flight markers for this block on other peers
     // (including pending.peer when a second peer delivered the block first).
@@ -2636,14 +3004,26 @@ export class BlockSync {
             const requestTimeout = this.isTipBlock(headerEntry.height, bestHeader)
               ? TIP_BLOCK_STALL_TIMEOUT
               : peerInfo.stallTimeout;
+            const now = Date.now();
             this.state.pendingBlocks.set(hashHex, {
               height: headerEntry.height,
               peer: peerKey,
-              requestedAt: Date.now(),
+              requestedAt: now,
               timeout: requestTimeout,
             });
             peerInfo.count++;
+            if (headerEntry.height === this.state.nextHeightToProcess && this.hasCompletedInitialSync) {
+              this.scheduleTipBlockHedge(now);
+            }
           }
+        } else if (
+          this.hasCompletedInitialSync &&
+          headerEntry.height === this.state.nextHeightToProcess &&
+          this.state.pendingBlocks.has(hashHex)
+        ) {
+          // Another peer announced the in-flight tip block: hedge immediately if
+          // TIP_BLOCK_HEDGE_DELAY_MS has already elapsed.
+          this.maybeHedgeTipBlock();
         }
       } else if (inv.type === InvType.MSG_TX || inv.type === InvType.MSG_WTX) {
         // Classic transaction announcement → getdata (BIP-339 aware).
@@ -2686,7 +3066,7 @@ export class BlockSync {
     }
 
     if (blocksToRequest.length > 0) {
-      this.sendGetData(peer, blocksToRequest);
+      this.sendGetData(peer, blocksToRequest, this.hasCompletedInitialSync && blocksToRequest.length === 1);
     }
 
     if (txsToRequest.length > 0) {
@@ -3616,10 +3996,11 @@ export class BlockSync {
         continue;
       }
 
-      // Skip if already pending or downloaded
+      // Skip if already pending, downloaded, or being reconstructed from cmpctblock
       if (
         this.state.pendingBlocks.has(hashHex) ||
-        this.state.downloadedBlocks.has(hashHex)
+        this.state.downloadedBlocks.has(hashHex) ||
+        this.reconstructingCompactBlocks.has(hashHex)
       ) {
         this.state.nextHeightToRequest++;
         continue;
@@ -3666,15 +4047,19 @@ export class BlockSync {
       const assignTo = (peer: Peer, peerKey: string, peerInfo: PeerInFlight): void => {
         const queue = peerQueues.get(peerKey)!;
         queue.push(headerEntry.hash);
+        const now = Date.now();
         this.state.pendingBlocks.set(hashHex, {
           height,
           peer: peerKey,
-          requestedAt: Date.now(),
+          requestedAt: now,
           timeout: tipBlock ? TIP_BLOCK_STALL_TIMEOUT : peerInfo.stallTimeout,
         });
         peerInfo.count++;
         assigned = true;
         requested++;
+        if (tipBlock && this.hasCompletedInitialSync && height === this.state.nextHeightToProcess) {
+          this.scheduleTipBlockHedge(now);
+        }
       };
 
       const assignNow = Date.now();
@@ -3779,15 +4164,22 @@ export class BlockSync {
         (p) => `${p.host}:${p.port}` === peerKey
       );
       if (peer) {
-        this.sendGetData(peer, hashes);
+        this.sendGetData(
+          peer,
+          hashes,
+          this.hasCompletedInitialSync && hashes.length === 1
+        );
       }
     }
   }
 
   /**
    * Send a getdata message requesting blocks.
+   * When `preferCompact` is true (single post-IBD tip block to a BIP-152 v2
+   * peer with a live mempool), request MSG_CMPCT_BLOCK so even low-bandwidth
+   * peers deliver a ~15 KB compact block instead of a 2–4 MB full block.
    */
-  private sendGetData(peer: Peer, hashes: Buffer[]): void {
+  private sendGetData(peer: Peer, hashes: Buffer[], preferCompact: boolean = false): void {
     // Register each requested block with the peer's in-flight tracker so
     // PeerManager.evictStaleOutboundPeers() can see this peer is actively
     // serving a download and won't drop it before delivery. Without this,
@@ -3799,11 +4191,18 @@ export class BlockSync {
       peer.addBlockInFlight(hash.toString("hex"));
     }
 
+    const useCompact =
+      preferCompact &&
+      this.hasCompletedInitialSync &&
+      this.mempool !== null &&
+      hashes.length === 1 &&
+      this.peerSupportsCompactV2(peer);
+
     // Batch into multiple messages if needed
     for (let i = 0; i < hashes.length; i += MAX_GETDATA_ITEMS) {
       const batch = hashes.slice(i, i + MAX_GETDATA_ITEMS);
       const inventory: InvVector[] = batch.map((hash) => ({
-        type: InvType.MSG_WITNESS_BLOCK,
+        type: useCompact ? InvType.MSG_CMPCT_BLOCK : InvType.MSG_WITNESS_BLOCK,
         hash,
       }));
 
@@ -4419,12 +4818,16 @@ export class BlockSync {
         // best-header chain's height entry is the LOSING competing fork (B2),
         // so this clear would re-point the view at the wrong branch and settle
         // the node there — the exact Reorg-wave-3 bug.  Skip + reset the signal.
+        let usedPerBlockRollback = false;
         if (this.reorgAbortRestoredTip !== null) {
           console.log(
             `[reorg] connect-fail cleanup skipped — active chain already restored ` +
               `to ${this.reorgAbortRestoredTip.toString("hex").slice(0, 16)} by connectBlock`
           );
           this.reorgAbortRestoredTip = null;
+        } else if (this.rolledBackFailedBlockTx) {
+          this.rolledBackFailedBlockTx = false;
+          usedPerBlockRollback = true;
         } else {
           this.discardUnflushedView();
         }
@@ -4454,7 +4857,7 @@ export class BlockSync {
             // Rewind to last flushed height so the next attempt re-processes
             // from a known-good DB state. Do NOT process.exit — keep the node
             // alive so RPC remains queryable for triage.
-            const rewindTo = this.lastFlushedHeight + 1;
+            const rewindTo = usedPerBlockRollback ? height : this.lastFlushedHeight + 1;
             this.state.nextHeightToProcess = rewindTo;
             this.state.nextHeightToRequest = rewindTo;
           } else if (cls === "chainstate") {
@@ -4493,14 +4896,15 @@ export class BlockSync {
             // Conservative fallback: rewind and let the bounded retry keep
             // running. Don't exit on unknown errors — that's been the most
             // expensive misdiagnosis class.
-            const rewindTo = this.lastFlushedHeight + 1;
+            const rewindTo = usedPerBlockRollback ? height : this.lastFlushedHeight + 1;
             this.state.nextHeightToProcess = rewindTo;
             this.state.nextHeightToRequest = rewindTo;
           }
         } else {
           // Normal retry: rewind to last flushed height so we re-process
-          // from a known-good DB state.
-          const rewindTo = this.lastFlushedHeight + 1;
+          // from a known-good DB state (or stay at `height` when the single
+          // failed block was cleanly rolled back via rollbackBlockTx).
+          const rewindTo = usedPerBlockRollback ? height : this.lastFlushedHeight + 1;
           this.state.nextHeightToProcess = rewindTo;
           this.state.nextHeightToRequest = rewindTo;
         }
@@ -4559,8 +4963,18 @@ export class BlockSync {
         memSnap,
         this.utxoManager.getMaxCacheBytes(),
       );
-      if ((cacheFlush || rssFlush) && this.utxoManager.getDirtyCount() > 0) {
-        const why = cacheFlush ? "cache" : "rss";
+      const periodicPostIbdFlush =
+        this.hasCompletedInitialSync &&
+        (height - this.lastFlushedHeight >= POST_IBD_FLUSH_BLOCKS ||
+          Date.now() - this.lastFlushTime >= POST_IBD_FLUSH_INTERVAL_MS);
+      if ((cacheFlush || rssFlush || periodicPostIbdFlush) && this.utxoManager.getDirtyCount() > 0) {
+        // Yield once before a heavy LevelDB UTXO flush post-IBD so pending
+        // getblockcount/getblockchaininfo RPC probes see the already-advanced
+        // tip immediately instead of queueing behind LevelDB I/O.
+        if (this.hasCompletedInitialSync) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+        const why = cacheFlush ? "cache" : rssFlush ? "rss" : "periodic";
         console.log(
           `UTXO memory flush (${why}) at height ${height}: ${this.utxoManager.getCacheSize()} entries | ${formatMemoryBreakdown(memSnap)}`,
         );
@@ -4586,7 +5000,8 @@ export class BlockSync {
           break;
         }
         this.lastFlushedHeight = height;
-        if (!cacheFlush) this.rssFlushGate.recordFlush(memSnap);
+        this.lastFlushTime = Date.now();
+        if (!cacheFlush && rssFlush) this.rssFlushGate.recordFlush(memSnap);
 
         // Incremental GC only. Full GC (true) while 15 bun:ffi script-check
         // workers are live is the 340890 SIGSEGV class: compacting the
@@ -4701,6 +5116,8 @@ export class BlockSync {
     if (this.reorgAbortRestoredTip !== null) {
       // connectBlock already restored the original active tip (reorg).
       this.reorgAbortRestoredTip = null;
+    } else if (this.rolledBackFailedBlockTx) {
+      this.rolledBackFailedBlockTx = false;
     } else {
       this.discardUnflushedView();
     }
@@ -5741,6 +6158,7 @@ export class BlockSync {
     // ActivateBestChainStep parity — see the field doc + the reorg-abort
     // restore below).
     this.reorgAbortRestoredTip = null;
+    this.rolledBackFailedBlockTx = false;
     this.reorgInvalidIntermediate = null;
     // Reset the reorg-deferral signal for this attempt (Core AcceptBlock /
     // ActivateBestChain parity — set by the reorg dispatch when a bridging body
@@ -5813,6 +6231,27 @@ export class BlockSync {
       this.chainStateManager.getBestBlock().height > 0 &&
       !block.header.prevBlock.equals(oldTipBeforeConnect)
     ) {
+      // Pattern D safety with deferred post-IBD flushes: before mutating the
+      // in-memory UTXO view for a competing-fork reorg, ensure disk matches
+      // `oldTipBeforeConnect` so `abortFailedReorg() -> discardView(oldTipBeforeConnect)`
+      // always restores the exact active tip even if recent post-IBD tip blocks
+      // had not yet been flushed.
+      if (this.utxoManager.getDirtyCount() > 0 || this.db.stagedConnectCount() > 0) {
+        const preReorgOps = await this.buildViewTipChainStateOps();
+        if (
+          !(await this.durableFlushDirty(
+            preReorgOps,
+            `pre-reorg UTXO flush at height ${this.chainStateManager.getBestBlock().height}`
+          ))
+        ) {
+          this.recordConnectError(fatalRefusal());
+          return false;
+        }
+        if (preReorgOps.length > 0 && this.lastViewTipHeight !== null) {
+          this.lastFlushedHeight = this.lastViewTipHeight;
+          this.lastFlushTime = Date.now();
+        }
+      }
       reorgAttempted = true;
       this.connectReorgRestoreTip = oldTipBeforeConnect;
       reorgUtxoFixed = await this.handleReorgUtxoAndCollect(
@@ -6021,42 +6460,63 @@ export class BlockSync {
       utxoBestBlockHashHexLE = undefined;
     }
 
-    const coreResult = await coreConnectBlockChecks(
-      block,
-      height,
-      this.utxoManager,
-      this.params,
-      {
-        skipScripts,
-        prevMTP: blockPrevMTP,
-        enforceBIP68,
-        scriptThreads: this.scriptThreads,
-        // MANDATORY height-gated consensus flags (Core GetBlockScriptFlags).
-        verifyDERSig: height >= this.params.bip66Height,
-        verifyCLTV: height >= this.params.bip65Height,
-        verifyCSV: height >= this.params.csvHeight,
-        verifyNullDummy: height >= this.params.segwitHeight,
-        genesisHashHex: genesisHashHexLE,
-        utxoBestBlockHashHex: utxoBestBlockHashHexLE,
-        // Per-coin MTP for accurate BIP-68 time-based sequence lock enforcement.
-        // Uses HeaderSync to look up the MTP at (coinHeight - 1).
-        // Core CalculateSequenceLocks: GetAncestor(max(coinHeight-1,0))
-        // ->GetMedianTimePast(). Throws MissingAncestorHeaderError (caught
-        // below) instead of answering from a partial window — 2026-10-03,
-        // valid block 942168 was rejected bad-txns-nonfinal on a
-        // snapshot-booted slice because coin 937977's MTP was the median of
-        // the 3 indexed headers 937974..937976.
-        getUTXOMTP: (coinHeight: number) =>
-          this.headerSync.getCoinMedianTimePast(coinHeight),
-      }
-    ).catch((err: unknown) => {
-      if (err instanceof MissingAncestorHeaderError) {
-        return { ok: false as const, error: `Block ${hashHex.slice(0, 16)}... at height ${height} not connected: ${err.message}` };
+    // For non-reorg connects, wrap coreConnectBlockChecks in a per-block UTXO
+    // rollback journal so a validation failure (e.g. bad-cb-amount, bad script)
+    // discards ONLY this block's mutations and leaves earlier valid unflushed
+    // post-IBD blocks intact in the UTXO cache.
+    const usePerBlockTx = !reorgAttempted;
+    if (usePerBlockTx) {
+      this.utxoManager.beginBlockTx();
+    }
+
+    let coreResult: Awaited<ReturnType<typeof coreConnectBlockChecks>>;
+    try {
+      coreResult = await coreConnectBlockChecks(
+        block,
+        height,
+        this.utxoManager,
+        this.params,
+        {
+          skipScripts,
+          prevMTP: blockPrevMTP,
+          enforceBIP68,
+          scriptThreads: this.scriptThreads,
+          // MANDATORY height-gated consensus flags (Core GetBlockScriptFlags).
+          verifyDERSig: height >= this.params.bip66Height,
+          verifyCLTV: height >= this.params.bip65Height,
+          verifyCSV: height >= this.params.csvHeight,
+          verifyNullDummy: height >= this.params.segwitHeight,
+          genesisHashHex: genesisHashHexLE,
+          utxoBestBlockHashHex: utxoBestBlockHashHexLE,
+          // Per-coin MTP for accurate BIP-68 time-based sequence lock enforcement.
+          // Uses HeaderSync to look up the MTP at (coinHeight - 1).
+          // Core CalculateSequenceLocks: GetAncestor(max(coinHeight-1,0))
+          // ->GetMedianTimePast(). Throws MissingAncestorHeaderError (caught
+          // below) instead of answering from a partial window — 2026-10-03,
+          // valid block 942168 was rejected bad-txns-nonfinal on a
+          // snapshot-booted slice because coin 937977's MTP was the median of
+          // the 3 indexed headers 937974..937976.
+          getUTXOMTP: (coinHeight: number) =>
+            this.headerSync.getCoinMedianTimePast(coinHeight),
+        }
+      ).catch((err: unknown) => {
+        if (err instanceof MissingAncestorHeaderError) {
+          return { ok: false as const, error: `Block ${hashHex.slice(0, 16)}... at height ${height} not connected: ${err.message}` };
+        }
+        throw err;
+      });
+    } catch (err) {
+      if (usePerBlockTx) {
+        this.utxoManager.rollbackBlockTx();
       }
       throw err;
-    });
+    }
 
     if (!coreResult.ok) {
+      if (usePerBlockTx) {
+        this.utxoManager.rollbackBlockTx();
+        this.rolledBackFailedBlockTx = true;
+      }
       const m = coreResult.error;
       console.warn(m);
       this.recordConnectError(m);
@@ -6066,6 +6526,9 @@ export class BlockSync {
       // partially-connected competing branch.
       abortFailedReorg();
       return false;
+    }
+    if (usePerBlockTx) {
+      this.utxoManager.commitBlockTx();
     }
 
     // ── Persist undo data near the tip ──
@@ -6151,12 +6614,32 @@ export class BlockSync {
     this.utxoManager.setBestBlock(blockHash);
     // bestHeader was already fetched in the preamble for the assumevalid gate.
     const atTip = !bestHeader || height >= bestHeader.height;
-    // Flush whenever we persist reorg-window body/undo so those ops actually
-    // reach disk this call (the batch below / the force-flush else-branch commit
-    // newTipUndoOp + newTipTxIndexOps). Deep-IBD blocks fall outside the window,
-    // so their flush cadence (FLUSH_INTERVAL) is unchanged.
+    // Once initial sync has completed, do NOT block every single +1 live tip
+    // extension on a full LevelDB UTXO flush before updating chainState tip.
+    // Raw block body, undo data, and txindex are content-addressed and written
+    // promptly; height->hash and block_index status/nTx are staged in ChainDB
+    // and flushed atomically with dirty coins + CHAIN_STATE on memory pressure,
+    // periodic post-IBD cadence, reorg, RPC flush, or clean shutdown (Pattern D).
+    const deferPostIbdFlush =
+      this.hasCompletedInitialSync &&
+      !reorgAttempted &&
+      reorgPendingOps.length === 0 &&
+      height % FLUSH_INTERVAL !== 0;
+    // Flush whenever we persist reorg-window body/undo during initial sync or
+    // reorg so those ops reach disk this call. Deep-IBD blocks fall outside the
+    // window, so their flush cadence (FLUSH_INTERVAL) is unchanged.
     const shouldFlush =
-      atTip || withinReorgWindow || height % FLUSH_INTERVAL === 0;
+      !deferPostIbdFlush &&
+      (atTip || withinReorgWindow || height % FLUSH_INTERVAL === 0);
+
+    // When deferring the post-IBD UTXO flush, persist content-addressed undo
+    // data directly (like putBlock / Bitcoin Core's rev*.dat) so reorg or
+    // invalidateblock can always read it without forcing a full coins flush.
+    const hasPersistedUndo = newTipUndoOp !== null;
+    if (deferPostIbdFlush && newTipUndoOp) {
+      await this.db.putUndoData(blockHash, newTipUndoOp.value!);
+      newTipUndoOp = null;
+    }
 
     // Store raw block data when near the tip so we can serve blocks to
     // peers via getdata.  During deep IBD this is skipped for performance.
@@ -6316,11 +6799,17 @@ export class BlockSync {
     // CHAIN_STATE that load() had to roll back (cf3b7dd). Readers see staged
     // entries through ChainDB.getBlockHashByHeight / getBlockIndex.
     if (!shouldFlush) {
+      const stagedStatusBits = withinReorgWindow
+        ? 1 | 2 | 4 | 8 | (hasPersistedUndo ? 16 : 0)
+        : undefined;
+      const stagedDataPos = withinReorgWindow ? 1 : undefined;
       this.db.stageConnectedBlock(
         this.utxoManager.getCoinsViewDB(),
         height,
         blockHash,
-        block.transactions.length
+        block.transactions.length,
+        stagedStatusBits,
+        stagedDataPos
       );
     }
 
@@ -6405,6 +6894,7 @@ export class BlockSync {
       // txindex + block-index + header + chain-state.
       await this.utxoManager.flushDirty(extraOps);
       this.lastFlushedHeight = height;
+      this.lastFlushTime = Date.now();
     } else {
       // No flush this iteration — but if a reorg accumulated ops we
       // MUST commit them somewhere atomic.  Force a flush in that
@@ -6422,6 +6912,7 @@ export class BlockSync {
         extraOps.push(...(await this.buildViewTipChainStateOps()));
         await this.utxoManager.flushDirty(extraOps);
         this.lastFlushedHeight = height;
+        this.lastFlushTime = Date.now();
       }
     }
 
@@ -6437,6 +6928,14 @@ export class BlockSync {
       if (headerEntry3) {
         this.chainStateManager.updateTip(blockHash, height, headerEntry3.chainWork);
       }
+    }
+
+    // Post-IBD tip extension: yield one macrotask tick immediately after
+    // updating chainState tip so any queued RPC probe (getblockcount /
+    // getblockchaininfo) observes the new height before mempool removal,
+    // blockConnected listeners, or any memory-triggered flush run.
+    if (this.hasCompletedInitialSync && atTip) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
 
     // Keep the mempool's notion of the current tip height in sync with
@@ -6979,6 +7478,9 @@ export class BlockSync {
       this.state.nextHeightToProcess <= bestHeader.height &&
       this.state.pendingBlocks.size > 0
     ) {
+      if (this.hasCompletedInitialSync) {
+        this.maybeHedgeTipBlock();
+      }
       this.requestBlocks();
     }
   }
@@ -7019,10 +7521,22 @@ export class BlockSync {
       return;
     }
 
+    const alreadyCompletedInitialSync = this.hasCompletedInitialSync;
     this.ibdComplete = true;
     this.hasCompletedInitialSync = true;
+
+    if (alreadyCompletedInitialSync) {
+      // Steady-state post-IBD tip extension: we already transitioned out of
+      // initial sync. Do not re-log "IBD complete!" or trigger a redundant
+      // full-cache LevelDB UTXO flush on every +1 tip block (periodic /
+      // memory-threshold / reorg / clean-shutdown flushes persist coins +
+      // CHAIN_STATE atomically together).
+      return;
+    }
+
     this.logProgress();
     console.log("IBD complete! Switching to normal operation.");
+    this.maybePromoteHighBandwidthPeers();
 
     if (isFatal()) return;
     // Coins + CHAIN_STATE in one batch (never coins alone). Gate 6: retried
@@ -7039,6 +7553,7 @@ export class BlockSync {
       if (flushedAt > this.lastFlushedHeight) {
         this.lastFlushedHeight = flushedAt;
       }
+      this.lastFlushTime = Date.now();
     }
   }
 

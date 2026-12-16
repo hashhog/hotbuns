@@ -412,6 +412,18 @@ export class CoinsViewCache extends CoinsView {
   private dirtyKeys: Set<string>;
 
   /**
+   * Optional per-block rollback journal (Core throwaway child CCoinsViewCache
+   * equivalent). When active, records the FIRST pre-mutation state of each key
+   * modified by addCoin/spendEntry so a failed ConnectBlock can roll back ONLY
+   * that block's UTXO mutations without discarding earlier valid unflushed blocks.
+   */
+  private txJournal: Map<
+    string,
+    { existed: boolean; coin: Coin | null; dirty: boolean; fresh: boolean }
+  > | null = null;
+  private txSavedHashBlock: Buffer | null = null;
+
+  /**
    * Bumped on every coin-state mutation (add/spend).  sync()/flush() compare
    * it across their `await batchWrite` to detect a concurrent ConnectBlock
    * mutating the cache while LevelDB was writing (the old completeIBD
@@ -579,6 +591,68 @@ export class CoinsViewCache extends CoinsView {
    * @param coin - The coin data
    * @param possibleOverwrite - True if an unspent coin may already exist
    */
+  private recordTxOriginal(key: string, existing: CoinEntry | undefined): void {
+    if (this.txJournal === null || this.txJournal.has(key)) return;
+    if (existing === undefined) {
+      this.txJournal.set(key, { existed: false, coin: null, dirty: false, fresh: false });
+    } else {
+      this.txJournal.set(key, {
+        existed: true,
+        coin: existing.coin,
+        dirty: existing.dirty,
+        fresh: existing.fresh,
+      });
+    }
+  }
+
+  /** Begin a per-block rollback journal on this cache. */
+  beginTransaction(): void {
+    this.txJournal = new Map();
+    this.txSavedHashBlock = this.hashBlock;
+  }
+
+  /** Commit the active per-block journal (O(1) clear). */
+  commitTransaction(): void {
+    this.txJournal = null;
+    this.txSavedHashBlock = null;
+  }
+
+  /** Roll back every mutation recorded since beginTransaction(). */
+  rollbackTransaction(): Buffer | null {
+    if (this.txJournal === null) return null;
+    for (const [key, saved] of this.txJournal) {
+      const current = this.cache.get(key);
+      if (current !== undefined) {
+        this.cachedCoinsUsage -= coinMemoryUsage(current.coin) + CACHE_ENTRY_OVERHEAD;
+      }
+      if (saved.existed) {
+        this.cache.set(key, {
+          coin: saved.coin,
+          dirty: saved.dirty,
+          fresh: saved.fresh,
+        });
+        this.cachedCoinsUsage += coinMemoryUsage(saved.coin) + CACHE_ENTRY_OVERHEAD;
+        if (saved.dirty) {
+          this.dirtyKeys.add(key);
+        } else {
+          this.dirtyKeys.delete(key);
+        }
+      } else {
+        this.cache.delete(key);
+        this.dirtyKeys.delete(key);
+      }
+    }
+    if (this.cachedCoinsUsage < 0) this.cachedCoinsUsage = 0;
+    const restoredHash = this.txSavedHashBlock;
+    if (restoredHash !== null) {
+      this.hashBlock = restoredHash;
+    }
+    this.txJournal = null;
+    this.txSavedHashBlock = null;
+    this.mutationSeq++;
+    return restoredHash;
+  }
+
   addCoin(outpoint: OutPoint, coin: Coin, possibleOverwrite: boolean): void {
     // Skip unspendable outputs.  Mirrors bitcoin-core/src/script/script.h
     // `CScript::IsUnspendable`: OP_RETURN-prefixed OR scriptPubKey larger
@@ -606,6 +680,8 @@ export class CoinsViewCache extends CoinsView {
       fresh = !existing || !existing.dirty;
     }
 
+    this.recordTxOriginal(key, existing);
+
     // Update memory usage
     if (existing) {
       this.cachedCoinsUsage -= coinMemoryUsage(existing.coin);
@@ -629,6 +705,7 @@ export class CoinsViewCache extends CoinsView {
    * is known.
    */
   private spendEntry(key: string, entry: CoinEntry): void {
+    this.recordTxOriginal(key, entry);
     this.cachedCoinsUsage -= coinMemoryUsage(entry.coin);
     this.mutationSeq++;
 
@@ -1670,6 +1747,28 @@ export class UTXOManager implements UTXOSet {
    */
   shouldFlush(): boolean {
     return this.cache.shouldFlush();
+  }
+
+  /**
+   * Begin a per-block UTXO mutation transaction so a failed ConnectBlock can
+   * roll back only its own mutations without discarding earlier valid unflushed
+   * post-IBD blocks.
+   */
+  beginBlockTx(): void {
+    this.cache.beginTransaction();
+  }
+
+  /** Commit the active per-block UTXO mutation transaction. */
+  commitBlockTx(): void {
+    this.cache.commitTransaction();
+  }
+
+  /** Roll back the active per-block UTXO mutation transaction. */
+  rollbackBlockTx(): void {
+    const restoredHash = this.cache.rollbackTransaction();
+    if (restoredHash !== null) {
+      this.viewDB.setBestBlock(restoredHash);
+    }
   }
 
   /**

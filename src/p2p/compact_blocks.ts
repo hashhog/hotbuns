@@ -523,7 +523,7 @@ export class PartiallyDownloadedBlock {
    * @returns List of missing indices after mempool search
    */
   fillFromMempool(
-    mempool: { getTransaction(txid: Buffer): MempoolEntry | null; getAllEntries?(): MempoolEntry[] },
+    mempool: { getTransaction(txid: Buffer): MempoolEntry | null; getAllEntries?(): Iterable<MempoolEntry> },
     extraTxn: Transaction[] = []
   ): number[] {
     // have_txn[i] tracks whether slot i has been claimed (filled OR collided-and-cleared).
@@ -541,7 +541,7 @@ export class PartiallyDownloadedBlock {
     // Core: blockencodings.cpp:120-145
     if (mempool.getAllEntries) {
       for (const entry of mempool.getAllEntries()) {
-        const wtxid = getWTxId(entry.tx);
+        const wtxid = entry.wtxid ?? getWTxId(entry.tx);
         const shortId = computeShortTxIdValue(this.k0, this.k1, wtxid);
         const idx = this.shortIdToIndex.get(shortId);
 
@@ -834,6 +834,20 @@ export class CompactBlockManager {
   }
 
   /**
+   * Number of peers currently promoted to high-bandwidth compact block mode.
+   */
+  getHighBandwidthPeerCount(): number {
+    return this.highBandwidthPeers.size;
+  }
+
+  /**
+   * Clear a pending partial block entry (e.g., once fully reconstructed from mempool).
+   */
+  clearPendingBlockTxn(peerId: string, blockHashHex: string): void {
+    this.peerStates.get(peerId)?.pendingBlockTxn.delete(blockHashHex);
+  }
+
+  /**
    * Create a compact block for sending to a peer.
    *
    * @param block - Full block
@@ -925,7 +939,7 @@ export class CompactBlockManager {
    */
   tryFillFromMempool(
     partial: PartiallyDownloadedBlock,
-    mempool: { getTransaction(txid: Buffer): MempoolEntry | null; getAllEntries?(): MempoolEntry[] },
+    mempool: { getTransaction(txid: Buffer): MempoolEntry | null; getAllEntries?(): Iterable<MempoolEntry> },
     extraTxn: Transaction[] = []
   ): number[] {
     const missing = partial.fillFromMempool(mempool, extraTxn);
@@ -966,7 +980,11 @@ export class CompactBlockManager {
    * @param payload - BlockTxn payload
    * @returns Reconstructed block or null
    */
-  handleBlockTxn(peerId: string, payload: BlockTxnPayload): Block | null {
+  handleBlockTxn(
+    peerId: string,
+    payload: BlockTxnPayload,
+    segwitActive: boolean = true
+  ): Block | null {
     const state = this.peerStates.get(peerId);
     if (!state) {
       return null;
@@ -985,7 +1003,7 @@ export class CompactBlockManager {
     // Remove from pending
     state.pendingBlockTxn.delete(blockHashHex);
 
-    return partial.getBlock();
+    return partial.getBlock(segwitActive);
   }
 
   /**
