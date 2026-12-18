@@ -9,6 +9,7 @@ import type { TCPSocketListener } from "bun";
 import {
   Peer,
   type PeerConfig,
+  type PeerConnType,
   type PeerEvents,
   type PeerState,
   type OnBanCallback,
@@ -1793,11 +1794,27 @@ export class PeerManager {
       isNearTip: () => (this.isIBDFn ? !this.isIBDFn() : false),
     };
 
+    const resolvedPeerConnType: PeerConnType =
+      connectionType === "inbound"
+        ? "inbound"
+        : connectionType === "feeler"
+          ? "feeler"
+          : this.isManualConnection(key)
+            ? "manual"
+            : connectionType;
+
+    let handshakeCompletedDuringConnect = false;
     const events: PeerEvents = {
       onConnect: (peer) => this.handlePeerConnect(peer),
       onDisconnect: (peer, error) => this.handlePeerDisconnect(peer, error),
       onMessage: (peer, msg) => this.handlePeerMessage(peer, msg),
-      onHandshakeComplete: (peer) => this.handleHandshakeComplete(peer),
+      onHandshakeComplete: (peer) => {
+        if (this.peers.get(key) === peer) {
+          this.handleHandshakeComplete(peer);
+        } else {
+          handshakeCompletedDuringConnect = true;
+        }
+      },
     };
 
     // Callback when peer reaches ban threshold
@@ -1816,7 +1833,7 @@ export class PeerManager {
       Peer.bip324V2Enabled() &&
       !this.isV1Only(key);
 
-    let peer = new Peer(config, events, onBan);
+    let peer = new Peer(config, events, onBan, { connType: resolvedPeerConnType });
 
     try {
       if (tryV2) {
@@ -1852,7 +1869,8 @@ export class PeerManager {
           } catch {
             // ignore — disconnect is idempotent
           }
-          peer = new Peer(config, events, onBan);
+          handshakeCompletedDuringConnect = false;
+          peer = new Peer(config, events, onBan, { connType: resolvedPeerConnType });
           await peer.connect(/* useV2 */ false);
           // We expose the v2 failure as a debug-level signal but do not
           // throw — v1 succeeded.
@@ -1910,6 +1928,10 @@ export class PeerManager {
         info.lastConnected = now;
         info.connectionType = connectionType;
         info.connectedTime = now;
+      }
+
+      if (handshakeCompletedDuringConnect && peer.state === "connected") {
+        this.handleHandshakeComplete(peer);
       }
 
       return peer;

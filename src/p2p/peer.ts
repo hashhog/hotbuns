@@ -141,8 +141,9 @@ export type OnBanCallback = (peer: Peer, reason: string) => void;
  * - "block_relay"  — outbound block-relay-only (no tx relay)
  * - "inbound"      — peer connected to us
  * - "manual"       — manually added via addnode / connect CLI
+ * - "feeler"       — short-lived outbound liveness probe (Core ConnectionType::FEELER)
  */
-export type PeerConnType = "full_relay" | "block_relay" | "inbound" | "manual";
+export type PeerConnType = "full_relay" | "block_relay" | "inbound" | "manual" | "feeler";
 
 /**
  * Optional constructor options that control ban/protection policy.
@@ -2153,11 +2154,14 @@ export class Peer {
       this.state = "connected";
       // Store the peer's best height from version message
       this.bestKnownHeight = this.versionPayload.startHeight;
-      this.events.onHandshakeComplete(this);
 
       // Post-handshake feature negotiation, version-gated like Core:
       // SENDHEADERS needs >= SENDHEADERS_VERSION (net_processing.cpp:5525),
       // SENDCMPCT needs >= SHORT_IDS_BLOCKS_VERSION (:3864).
+      // Send baseline low-bandwidth sendcmpct(false, 2) BEFORE firing
+      // onHandshakeComplete so any post-IBD high-bandwidth promotion triggered
+      // by __connect__ (e.g. when the peer sent sendcmpct pre-verack) sends
+      // sendcmpct(true, 2) AFTER rather than being overwritten by false.
       if (this.commonVersion >= SENDHEADERS_VERSION) {
         this.send({ type: "sendheaders", payload: null });
       }
@@ -2170,6 +2174,8 @@ export class Peer {
           payload: { enabled: false, version: 2n },
         });
       }
+
+      this.events.onHandshakeComplete(this);
     }
   }
 
