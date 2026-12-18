@@ -968,6 +968,16 @@ describe("PeerManager.connectPeer connType wiring + real TCP BIP-152 compact blo
     const block104WithTxHex = block104WithTxHash.toString("hex");
     const cmpct104 = createCompactBlockFromBlock(block104WithTx, 42424n);
 
+    // Block 105: peerB silently ignores MSG_CMPCT_BLOCK (no cmpctblock reply at all),
+    // then answers MSG_WITNESS_BLOCK after the 15s full-stall fallback.
+    const block105 = mineRegtestBlock(
+      block104WithTxHash,
+      block104WithTx.header.timestamp + 600,
+      105
+    );
+    const block105Hash = getBlockHash(block105.header);
+    const block105Hex = block105Hash.toString("hex");
+
     const srvB = startLoopbackPeerServer({
       startHeight: 102,
       announceCompactV2: true,
@@ -981,10 +991,12 @@ describe("PeerManager.connectPeer connType wiring + real TCP BIP-152 compact blo
               send({ type: "cmpctblock", payload: cmpct104 });
             } else if (hex === block104WithTxHex && inv.type === InvType.MSG_WITNESS_BLOCK) {
               send({ type: "block", payload: { block: block104WithTx } });
+            } else if (hex === block105Hex && inv.type === InvType.MSG_WITNESS_BLOCK) {
+              send({ type: "block", payload: { block: block105 } });
             }
           }
         }
-        // Deliberately ignore getblocktxn to test timeout -> MSG_WITNESS_BLOCK fallback!
+        // Deliberately ignore getblocktxn for block 104 AND MSG_CMPCT_BLOCK for block 105!
       },
     });
 
@@ -1026,9 +1038,18 @@ describe("PeerManager.connectPeer connType wiring + real TCP BIP-152 compact blo
       }
       expect(await waitUntil(() => bs!.isIBDComplete() && chainState.getBestBlock().height === 102, 4000)).toBe(true);
 
+      // Negative control: an unsolicited NOTFOUND(MSG_CMPCT_BLOCK) from a non-assigned peer
+      // (peerB) for block 103 BEFORE it is requested must NOT poison compactFailedBlocks!
+      srvB.send({
+        type: "notfound",
+        payload: { inventory: [{ type: InvType.MSG_CMPCT_BLOCK, hash: block103Hash }] },
+      });
+      await Bun.sleep(50);
+
       // Part 1: peerA has delivered 102 blocks so requestBlocks picks peerA first for block 103
-      // with MSG_CMPCT_BLOCK. peerA replies NOTFOUND(MSG_CMPCT_BLOCK) -> BlockSync must
-      // immediately clear pending and ask peerB with MSG_WITNESS_BLOCK (< 900ms, BEFORE the 1.5s hedge!).
+      // with MSG_CMPCT_BLOCK (proving peerB's unsolicited NOTFOUND did not poison compactFailedBlocks).
+      // peerA replies NOTFOUND(MSG_CMPCT_BLOCK) -> BlockSync must immediately clear pending and
+      // ask peerB with MSG_WITNESS_BLOCK (< 900ms, BEFORE the 1.5s hedge!).
       srvA.received.length = 0;
       srvB.received.length = 0;
       peerA.updateSyncedHeaders(103);
@@ -1051,8 +1072,9 @@ describe("PeerManager.connectPeer connType wiring + real TCP BIP-152 compact blo
 
       // Part 2: Disconnect peerA so only peerB remains, then announce block 104 (with missing tx).
       // peerB sends cmpctblock -> BlockSync sends getblocktxn -> peerB ignores getblocktxn.
-      // Backdate pending request timestamp and run handleStalled() -> BlockSync must fall back
-      // to MSG_WITNESS_BLOCK (never looping on MSG_CMPCT_BLOCK) and connect block 104!
+      // Age blockTxnRequestedAt past BLOCKTXN_FALLBACK_TIMEOUT_MS (5s) while keeping requestedAt
+      // strictly BELOW TIP_BLOCK_STALL_TIMEOUT (15s) so handleStalled() exercises the fast 5s
+      // getblocktxn fallback branch directly (not the 15s full-stall branch)!
       pm.disconnectPeer(`127.0.0.1:${srvA.port}`);
       expect(await waitUntil(() => pm.getConnectedPeers().length === 1, 2000)).toBe(true);
 
@@ -1068,21 +1090,50 @@ describe("PeerManager.connectPeer connType wiring + real TCP BIP-152 compact blo
         )
       ).toBe(true);
 
-      // Simulate blocktxn timeout by aging pendingBlocks entry and running handleStalled()
-      const state = (bs as unknown as { state: { pendingBlocks: Map<string, { requestedAt: number; blockTxnRequestedAt?: number }> } }).state;
+      const state = (bs as unknown as {
+        state: {
+          pendingBlocks: Map<string, { requestedAt: number; blockTxnRequestedAt?: number }>;
+        };
+      }).state;
       const pending104 = state.pendingBlocks.get(block104WithTxHex);
       expect(pending104).toBeDefined();
-      pending104!.requestedAt = Date.now() - 20_000;
-      if (pending104!.blockTxnRequestedAt !== undefined) {
-        pending104!.blockTxnRequestedAt = Date.now() - 10_000;
-      }
+      expect(pending104!.blockTxnRequestedAt).toBeDefined();
+      pending104!.requestedAt = Date.now() - 6_000; // < 15s TIP_BLOCK_STALL_TIMEOUT
+      pending104!.blockTxnRequestedAt = Date.now() - 6_000; // >= 5s BLOCKTXN_FALLBACK_TIMEOUT_MS
       bs.handleStalled();
 
       expect(await waitUntil(() => chainState.getBestBlock().height === 104, 3000)).toBe(true);
       const b104Gets = getGetDataItems(srvB.received).filter((i) => i.hashHex === block104WithTxHex);
-      // First getdata was MSG_CMPCT_BLOCK, fallback getdata was MSG_WITNESS_BLOCK (never a 2nd MSG_CMPCT_BLOCK!)
+      // First getdata was MSG_CMPCT_BLOCK, fast fallback getdata was MSG_WITNESS_BLOCK (never a 2nd MSG_CMPCT_BLOCK!)
       expect(b104Gets.filter((i) => i.type === InvType.MSG_CMPCT_BLOCK).length).toBe(1);
       expect(b104Gets.filter((i) => i.type === InvType.MSG_WITNESS_BLOCK).length).toBeGreaterThanOrEqual(1);
+
+      // Part 3: Full-stall fallback when peerB ignores MSG_CMPCT_BLOCK completely (no cmpctblock reply):
+      // age requestedAt past TIP_BLOCK_STALL_TIMEOUT (15s) -> handleStalled() marks compactFailedBlocks
+      // and re-requests block 105 with MSG_WITNESS_BLOCK instead of looping on MSG_CMPCT_BLOCK.
+      srvB.received.length = 0;
+      peerB.updateSyncedHeaders(105);
+      await headerSync.processHeaders([block105.header], peerB);
+
+      expect(
+        await waitUntil(
+          () =>
+            getGetDataItems(srvB.received).some(
+              (i) => i.hashHex === block105Hex && i.type === InvType.MSG_CMPCT_BLOCK
+            ),
+          3000
+        )
+      ).toBe(true);
+
+      const pending105 = state.pendingBlocks.get(block105Hex);
+      expect(pending105).toBeDefined();
+      pending105!.requestedAt = Date.now() - 20_000; // > 15s TIP_BLOCK_STALL_TIMEOUT
+      bs.handleStalled();
+
+      expect(await waitUntil(() => chainState.getBestBlock().height === 105, 3000)).toBe(true);
+      const b105Gets = getGetDataItems(srvB.received).filter((i) => i.hashHex === block105Hex);
+      expect(b105Gets.filter((i) => i.type === InvType.MSG_CMPCT_BLOCK).length).toBe(1);
+      expect(b105Gets.filter((i) => i.type === InvType.MSG_WITNESS_BLOCK).length).toBeGreaterThanOrEqual(1);
     } finally {
       if (bs) await bs.stop();
       await pm.stop();

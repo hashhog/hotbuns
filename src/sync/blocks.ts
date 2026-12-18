@@ -1825,13 +1825,12 @@ export class BlockSync {
             inv.type === InvType.MSG_CMPCT_BLOCK
           ) {
             const hashHex = inv.hash.toString("hex");
-            if (inv.type === InvType.MSG_CMPCT_BLOCK) {
-              this.markCompactFailed(hashHex);
-              this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
-            }
             const pending = this.state.pendingBlocks.get(hashHex);
             if (pending && pending.peer === peerKey) {
               console.log(`NOTFOUND: block hash=${hashHex.slice(0, 16)} from=${peerKey}, clearing pending`);
+              if (inv.type === InvType.MSG_CMPCT_BLOCK) {
+                this.markCompactFailed(hashHex);
+              }
               this.state.pendingBlocks.delete(hashHex);
               this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
               peer.removeBlockInFlight(hashHex);
