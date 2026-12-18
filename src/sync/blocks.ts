@@ -364,6 +364,18 @@ const TIP_BLOCK_HEDGE_DELAY_MS = 1_500;
 /** Maximum extra peers hedged per post-IBD tip block before stall timeout. */
 const MAX_TIP_BLOCK_HEDGES = 2;
 
+/** Maximum tip distance (bestHeader.height - activeHeight) for low-bandwidth
+ *  single-block MSG_CMPCT_BLOCK getdata requests (Core FindNextBlocksToDownload). */
+const MAX_LOW_BW_CMPCT_TIP_DISTANCE = 2;
+
+/** Timeout (milliseconds) waiting for a BIP-152 blocktxn reply before falling
+ *  back to an explicit MSG_WITNESS_BLOCK getdata on the same pending request. */
+const BLOCKTXN_FALLBACK_TIMEOUT_MS = 5_000;
+
+/** Bounded FIFO cap for hashes whose compact-block fetch/reconstruction failed
+ *  so retries fall back cleanly to MSG_WITNESS_BLOCK without unbounded growth. */
+const MAX_COMPACT_FAILED_BLOCKS = 256;
+
 /** Maximum post-IBD tip blocks buffered in the in-memory UTXO cache before a
  *  periodic atomic UTXO + CHAIN_STATE flush (~1 hour on mainnet). */
 const POST_IBD_FLUSH_BLOCKS = 6;
@@ -480,6 +492,10 @@ export interface PendingBlockRequest {
   hedgedPeers?: Set<string>;
   /** Timestamp of the most recent post-IBD hedge request. */
   lastHedgeAt?: number;
+  /** True when this pending request used BIP-152 MSG_CMPCT_BLOCK / cmpctblock. */
+  compactRequested?: boolean;
+  /** Timestamp when getblocktxn was sent for this pending compact block. */
+  blockTxnRequestedAt?: number;
 }
 
 /**
@@ -603,6 +619,10 @@ export class BlockSync {
    *  onHeadersProcessed doesn't fire a redundant full-block getdata before
    *  reconstruction completes. */
   private reconstructingCompactBlocks: Set<string> = new Set();
+
+  /** Bounded set of block hashes for which compact-block fetch/reconstruction
+   *  failed or timed out; subsequent requests fall back to MSG_WITNESS_BLOCK. */
+  private compactFailedBlocks: Set<string> = new Set();
 
   /** Timestamp of the last durable UTXO + CHAIN_STATE flush. */
   private lastFlushTime: number = Date.now();
@@ -1739,9 +1759,10 @@ export class BlockSync {
     if (!this.peerManager) return [];
     return this.peerManager.getConnectedPeers().filter(
       (peer) =>
-        !peer.versionPayload ||
-        peer.versionPayload.services === undefined ||
-        canServeWitnessBlocks(peer.versionPayload.services)
+        peer.connType !== "feeler" &&
+        (!peer.versionPayload ||
+          peer.versionPayload.services === undefined ||
+          canServeWitnessBlocks(peer.versionPayload.services))
     );
   }
 
@@ -1798,12 +1819,21 @@ export class BlockSync {
             this.requestedTxInFlight.delete(inv.hash.toString("hex"));
             continue;
           }
-          if (inv.type === 2 || inv.type === 0x40000002) { // MSG_BLOCK or MSG_WITNESS_BLOCK
+          if (
+            inv.type === InvType.MSG_BLOCK ||
+            inv.type === InvType.MSG_WITNESS_BLOCK ||
+            inv.type === InvType.MSG_CMPCT_BLOCK
+          ) {
             const hashHex = inv.hash.toString("hex");
+            if (inv.type === InvType.MSG_CMPCT_BLOCK) {
+              this.markCompactFailed(hashHex);
+              this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
+            }
             const pending = this.state.pendingBlocks.get(hashHex);
             if (pending && pending.peer === peerKey) {
               console.log(`NOTFOUND: block hash=${hashHex.slice(0, 16)} from=${peerKey}, clearing pending`);
               this.state.pendingBlocks.delete(hashHex);
+              this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
               peer.removeBlockInFlight(hashHex);
               const peerInfo = this.peerInFlight.get(peerKey);
               if (peerInfo) {
@@ -2039,6 +2069,19 @@ export class BlockSync {
     }
   }
 
+  /** Record a block hash whose compact-block fetch/reconstruction failed or
+   *  timed out so retries use MSG_WITNESS_BLOCK instead of looping on compact. */
+  private markCompactFailed(hashHex: string): void {
+    if (this.compactFailedBlocks.has(hashHex)) return;
+    if (this.compactFailedBlocks.size >= MAX_COMPACT_FAILED_BLOCKS) {
+      const oldest = this.compactFailedBlocks.values().next().value;
+      if (oldest !== undefined) {
+        this.compactFailedBlocks.delete(oldest);
+      }
+    }
+    this.compactFailedBlocks.add(hashHex);
+  }
+
   /** Whether a peer has negotiated BIP-152 compact blocks v2 (either via
    *  Peer.handleMessage pre/post-verack or BlockSync's sendcmpct listener). */
   private peerSupportsCompactV2(peer: Peer): boolean {
@@ -2061,7 +2104,7 @@ export class BlockSync {
       return;
     }
     const candidates = this.getBlockDownloadPeers().filter((p) => {
-      if (p.connType === "inbound") return false;
+      if (p.connType === "inbound" || p.connType === "feeler") return false;
       if (!this.peerSupportsCompactV2(p)) return false;
       const pk = `${p.host}:${p.port}`;
       return !this.compactBlockManager.isHighBandwidthPeer(pk);
@@ -2139,8 +2182,8 @@ export class BlockSync {
         return typeof p.bestKnownHeight === "number" && p.bestKnownHeight >= pending.height;
       })
       .sort((a, b) => {
-        const aOut = a.connType === "inbound" ? 1 : 0;
-        const bOut = b.connType === "inbound" ? 1 : 0;
+        const aOut = a.connType === "inbound" || a.connType === "feeler" ? 1 : 0;
+        const bOut = b.connType === "inbound" || b.connType === "feeler" ? 1 : 0;
         if (aOut !== bOut) return aOut - bOut;
         const aInfo = this.peerInFlight.get(`${a.host}:${a.port}`);
         const bInfo = this.peerInFlight.get(`${b.host}:${b.port}`);
@@ -2170,7 +2213,13 @@ export class BlockSync {
     height: number
   ): void {
     const peerKey = `${peer.host}:${peer.port}`;
-    if (!this.state.pendingBlocks.has(hashHex) && !this.state.downloadedBlocks.has(hashHex)) {
+    this.markCompactFailed(hashHex);
+    this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
+    const existingPending = this.state.pendingBlocks.get(hashHex);
+    if (existingPending) {
+      existingPending.compactRequested = false;
+      existingPending.blockTxnRequestedAt = undefined;
+    } else if (!this.state.downloadedBlocks.has(hashHex)) {
       let peerInfo = this.peerInFlight.get(peerKey);
       if (!peerInfo) {
         peerInfo = {
@@ -2293,7 +2342,9 @@ export class BlockSync {
 
       // Request only the missing transactions via getblocktxn, keeping the block
       // tracked in pendingBlocks so stall/hedge/disconnect recovery still applies.
-      if (!this.state.pendingBlocks.has(hashHex)) {
+      const now = Date.now();
+      const existingPending = this.state.pendingBlocks.get(hashHex);
+      if (!existingPending) {
         let peerInfo = this.peerInFlight.get(peerKey);
         if (!peerInfo) {
           peerInfo = {
@@ -2305,18 +2356,22 @@ export class BlockSync {
           };
           this.peerInFlight.set(peerKey, peerInfo);
         }
-        const now = Date.now();
         this.state.pendingBlocks.set(hashHex, {
           height: headerEntry.height,
           peer: peerKey,
           requestedAt: now,
           timeout: TIP_BLOCK_STALL_TIMEOUT,
+          compactRequested: true,
+          blockTxnRequestedAt: now,
         });
         peerInfo.count++;
         peer.addBlockInFlight(hashHex);
         if (headerEntry.height === this.state.nextHeightToProcess && this.hasCompletedInitialSync) {
           this.scheduleTipBlockHedge(now);
         }
+      } else {
+        existingPending.compactRequested = true;
+        existingPending.blockTxnRequestedAt = now;
       }
       const req = this.compactBlockManager.createGetBlockTxn(blockHash, missing);
       if (!peer.send({ type: "getblocktxn", payload: req })) {
@@ -2464,6 +2519,7 @@ export class BlockSync {
 
     // Remove from pending
     this.state.pendingBlocks.delete(hashHex);
+    this.compactFailedBlocks.delete(hashHex);
     this.compactBlockManager.clearPendingBlockTxn(peerKey, hashHex);
     if (pending.peer !== peerKey) {
       this.compactBlockManager.clearPendingBlockTxn(pending.peer, hashHex);
@@ -3069,9 +3125,9 @@ export class BlockSync {
         // SEPARATE mechanism and is intentionally not consulted here — this is
         // the classic fluff/inv→getdata loop.
 
-        // Block-relay-only peers must never relay transactions to us
+        // Block-relay-only and feeler peers must never relay transactions to us
         // (Core RejectIncomingTxs → reject_tx_invs, net_processing.cpp:5601).
-        if (peer.connType === "block_relay") {
+        if (peer.connType === "block_relay" || peer.connType === "feeler") {
           continue;
         }
 
@@ -3098,7 +3154,19 @@ export class BlockSync {
     }
 
     if (blocksToRequest.length > 0) {
-      this.sendGetData(peer, blocksToRequest, this.hasCompletedInitialSync && blocksToRequest.length === 1);
+      const tipDistance = bestHeader
+        ? bestHeader.height - (this.state.nextHeightToProcess - 1)
+        : Infinity;
+      const preferCompact =
+        this.hasCompletedInitialSync &&
+        blocksToRequest.length === 1 &&
+        tipDistance <= MAX_LOW_BW_CMPCT_TIP_DISTANCE &&
+        peer.connType !== "inbound";
+      const usedCompact = this.sendGetData(peer, blocksToRequest, preferCompact);
+      if (usedCompact) {
+        const pending = this.state.pendingBlocks.get(blocksToRequest[0]!.toString("hex"));
+        if (pending) pending.compactRequested = true;
+      }
     }
 
     if (txsToRequest.length > 0) {
@@ -3967,6 +4035,14 @@ export class BlockSync {
     let peerIndex = 0;
     const now = Date.now();
     const peerList = Array.from(peers).sort((a, b) => {
+      // Steady-state post-IBD: prioritize outbound relay/manual peers ahead of
+      // inbound peers so inbound crawlers/spies cannot beat outbound full-relay
+      // peers when both announce a new tip block.
+      if (this.hasCompletedInitialSync) {
+        const aIsInbound = a.connType === "inbound" ? 1 : 0;
+        const bIsInbound = b.connType === "inbound" ? 1 : 0;
+        if (aIsInbound !== bIsInbound) return aIsInbound - bIsInbound;
+      }
       const aKey = `${a.host}:${a.port}`;
       const bKey = `${b.host}:${b.port}`;
       const aInfo = this.peerInFlight.get(aKey);
@@ -4187,6 +4263,7 @@ export class BlockSync {
     }
 
     // Send getdata messages to peers
+    const tipDistance = bestHeader.height - (this.state.nextHeightToProcess - 1);
     for (const [peerKey, hashes] of peerQueues) {
       if (hashes.length === 0) {
         continue;
@@ -4196,11 +4273,16 @@ export class BlockSync {
         (p) => `${p.host}:${p.port}` === peerKey
       );
       if (peer) {
-        this.sendGetData(
-          peer,
-          hashes,
-          this.hasCompletedInitialSync && hashes.length === 1
-        );
+        const preferCompact =
+          this.hasCompletedInitialSync &&
+          hashes.length === 1 &&
+          tipDistance <= MAX_LOW_BW_CMPCT_TIP_DISTANCE &&
+          peer.connType !== "inbound";
+        const usedCompact = this.sendGetData(peer, hashes, preferCompact);
+        if (usedCompact) {
+          const pending = this.state.pendingBlocks.get(hashes[0]!.toString("hex"));
+          if (pending) pending.compactRequested = true;
+        }
       }
     }
   }
@@ -4208,10 +4290,13 @@ export class BlockSync {
   /**
    * Send a getdata message requesting blocks.
    * When `preferCompact` is true (single post-IBD tip block to a BIP-152 v2
-   * peer with a live mempool), request MSG_CMPCT_BLOCK so even low-bandwidth
-   * peers deliver a ~15 KB compact block instead of a 2–4 MB full block.
+   * outbound peer with a live mempool whose compact fetch has not failed),
+   * request MSG_CMPCT_BLOCK so even low-bandwidth peers deliver a ~15 KB
+   * compact block instead of a 2–4 MB full block.
+   *
+   * @returns true if MSG_CMPCT_BLOCK was requested, false if MSG_WITNESS_BLOCK.
    */
-  private sendGetData(peer: Peer, hashes: Buffer[], preferCompact: boolean = false): void {
+  private sendGetData(peer: Peer, hashes: Buffer[], preferCompact: boolean = false): boolean {
     // Register each requested block with the peer's in-flight tracker so
     // PeerManager.evictStaleOutboundPeers() can see this peer is actively
     // serving a download and won't drop it before delivery. Without this,
@@ -4228,7 +4313,10 @@ export class BlockSync {
       this.hasCompletedInitialSync &&
       this.mempool !== null &&
       hashes.length === 1 &&
-      this.peerSupportsCompactV2(peer);
+      peer.connType !== "inbound" &&
+      peer.connType !== "feeler" &&
+      this.peerSupportsCompactV2(peer) &&
+      !this.compactFailedBlocks.has(hashes[0]!.toString("hex"));
 
     // Batch into multiple messages if needed
     for (let i = 0; i < hashes.length; i += MAX_GETDATA_ITEMS) {
@@ -4270,8 +4358,10 @@ export class BlockSync {
         console.warn(
           `blocks: getdata batch of ${batch.length} reverted — send to ${peer.host} dropped`
         );
+        return false;
       }
     }
+    return useCompact;
   }
 
   /**
@@ -7195,7 +7285,14 @@ export class BlockSync {
     );
     const criticalHashHex = criticalEntry?.hash.toString("hex") ?? "";
 
-    // Check for stalled requests
+    const stalledPeerLookup = new Map<string, Peer>();
+    if (this.peerManager) {
+      for (const p of this.peerManager.getConnectedPeers()) {
+        stalledPeerLookup.set(`${p.host}:${p.port}`, p);
+      }
+    }
+
+    // Check for stalled requests (and prompt getblocktxn fallback before full stall timeout)
     for (const [hashHex, pending] of this.state.pendingBlocks) {
       const elapsed = now - pending.requestedAt;
 
@@ -7210,6 +7307,16 @@ export class BlockSync {
         // Track stalls per peer
         const count = peerStalls.get(pending.peer) ?? 0;
         peerStalls.set(pending.peer, count + 1);
+      } else if (
+        pending.blockTxnRequestedAt !== undefined &&
+        now - pending.blockTxnRequestedAt >= BLOCKTXN_FALLBACK_TIMEOUT_MS
+      ) {
+        const stalledPeer = stalledPeerLookup.get(pending.peer);
+        const blockHash = Buffer.from(hashHex, "hex");
+        const entry = this.headerSync.getHeader(blockHash);
+        if (stalledPeer && entry) {
+          this.fallbackFullBlockFromCompact(stalledPeer, entry.hash, hashHex, pending.height);
+        }
       }
     }
 
@@ -7256,18 +7363,16 @@ export class BlockSync {
     }
 
     // Re-request stalled blocks
-    const stalledPeerLookup = new Map<string, Peer>();
-    if (this.peerManager) {
-      for (const p of this.peerManager.getConnectedPeers()) {
-        stalledPeerLookup.set(`${p.host}:${p.port}`, p);
-      }
-    }
     for (const hashHex of stalledBlocks) {
       const pending = this.state.pendingBlocks.get(hashHex);
       if (!pending) continue;
 
       // Remove from pending (both local map and peer's in-flight tracker)
       this.state.pendingBlocks.delete(hashHex);
+      this.compactBlockManager.clearPendingBlockTxn(pending.peer, hashHex);
+      if (pending.compactRequested || pending.blockTxnRequestedAt !== undefined) {
+        this.markCompactFailed(hashHex);
+      }
       const stalledPeer = stalledPeerLookup.get(pending.peer);
       if (stalledPeer) {
         stalledPeer.removeBlockInFlight(hashHex);
