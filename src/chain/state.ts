@@ -673,6 +673,7 @@ export class ChainStateManager {
       // MissingAncestorHeaderError, which is surfaced below as a
       // non-consensus "not connected" error.
       getUTXOMTP: timeCtx.coinMTP,
+      scriptExecutionCache: this.mempool?.getScriptExecutionCache?.(),
     }).catch((err: unknown) => {
       if (err instanceof MissingAncestorHeaderError) {
         return { ok: false as const, error: `block at height ${height} not connected: ${err.message}` };

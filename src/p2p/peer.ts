@@ -756,12 +756,17 @@ export class Peer {
             // (see processRecvBufferV2).
             this.flushV2SendBuffer();
             // Tighter deadline for the cipher handshake — the manager
-            // needs to know quickly whether to fall back to v1.
+            // needs to know quickly whether to fall back to v1. Respect an
+            // explicitly shorter handshakeTimeoutMs when configured.
+            const v2Deadline = Math.min(
+              V2_HANDSHAKE_DEADLINE_MS,
+              this.config.handshakeTimeoutMs ?? V2_HANDSHAKE_DEADLINE_MS,
+            );
             this.handshakeTimer = setTimeout(() => {
               if (!this.handshakeComplete && this.state !== "disconnected") {
                 this.disconnect("v2 handshake timeout");
               }
-            }, V2_HANDSHAKE_DEADLINE_MS);
+            }, v2Deadline);
           } else {
             // v1: send our VERSION immediately and arm the normal
             // handshake timeout.
@@ -917,11 +922,15 @@ export class Peer {
     if (useV2) {
       // Drain the V2Transport's queued ellswift pubkey + garbage.
       this.flushV2SendBuffer();
+      const v2Deadline = Math.min(
+        V2_HANDSHAKE_DEADLINE_MS,
+        this.config.handshakeTimeoutMs ?? V2_HANDSHAKE_DEADLINE_MS,
+      );
       this.handshakeTimer = setTimeout(() => {
         if (!this.handshakeComplete && this.state !== "disconnected") {
           this.disconnect("v2 handshake timeout");
         }
-      }, V2_HANDSHAKE_DEADLINE_MS);
+      }, v2Deadline);
     } else {
       this.sendVersionMessage();
       this.armHandshakeTimer();

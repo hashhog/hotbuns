@@ -60,6 +60,10 @@ export interface NodeConfig {
   /** -rpcpassword. Unset by default (see rpcUser). */
   rpcPassword?: string;
   maxOutbound: number;
+  /** Optional explicit cap on full-relay outbound peers (`--maxoutboundfullrelay=<N>`). */
+  maxOutboundFullRelay?: number;
+  /** True when `--max-outbound` / `maxoutbound=` was explicitly supplied by the operator. */
+  maxOutboundExplicit?: boolean;
   listen: boolean;
   port: number;
   /**
@@ -370,6 +374,41 @@ export interface ParsedArgs {
   args: string[];
 }
 
+/** Mainnet full-relay outbound target (+2 headroom above DONE Cell 3b's >= 8 floor). */
+export const MAINNET_DEFAULT_MAX_OUTBOUND_FULL_RELAY = 10;
+
+/** Mainnet total outbound target (10 full-relay + 2 block-relay) when --max-outbound is unset. */
+export const MAINNET_DEFAULT_MAX_OUTBOUND = 12;
+
+/**
+ * Resolve effective PeerManager outbound limits from merged CLI + config-file
+ * settings. On mainnet, defaults to 10 full-relay (12 total outbound) when
+ * unset so live mainnet keeps +2 headroom above the >= 8 full-relay floor
+ * without changing PeerManager's default MAX_OUTBOUND_FULL_RELAY === 8 in unit
+ * tests or non-mainnet networks.
+ */
+export function resolvePeerManagerOutboundLimits(
+  config: Pick<
+    NodeConfig,
+    "network" | "maxOutbound" | "maxOutboundFullRelay" | "maxOutboundExplicit"
+  >,
+): { maxOutbound: number; maxOutboundFullRelay?: number } {
+  if (config.network === "mainnet") {
+    const maxOutboundFullRelay =
+      config.maxOutboundFullRelay ?? MAINNET_DEFAULT_MAX_OUTBOUND_FULL_RELAY;
+    const maxOutbound = config.maxOutboundExplicit
+      ? config.maxOutbound
+      : Math.max(MAINNET_DEFAULT_MAX_OUTBOUND, maxOutboundFullRelay + 2);
+    return { maxOutbound, maxOutboundFullRelay };
+  }
+  return {
+    maxOutbound: config.maxOutbound,
+    ...(config.maxOutboundFullRelay !== undefined
+      ? { maxOutboundFullRelay: config.maxOutboundFullRelay }
+      : {}),
+  };
+}
+
 /** Mempool byte bound from `-maxmempool` (MB = 1,000,000 bytes, like Core). */
 export function mempoolMaxBytes(config: Pick<NodeConfig, "maxMempoolMB">): number {
   return (config.maxMempoolMB ?? 300) * 1_000_000;
@@ -479,7 +518,23 @@ export function parseArgs(argv: string[]): ParsedArgs {
           if (value) config.rpcPassword = value;
           break;
         case "max-outbound":
-          if (value) config.maxOutbound = parseInt(value, 10);
+        case "maxoutbound":
+          if (value) {
+            const parsed = parseInt(value, 10);
+            if (!Number.isNaN(parsed) && parsed >= 0) {
+              config.maxOutbound = parsed;
+              config.maxOutboundExplicit = true;
+            }
+          }
+          break;
+        case "maxoutboundfullrelay":
+        case "max-outbound-full-relay":
+          if (value) {
+            const parsed = parseInt(value, 10);
+            if (!Number.isNaN(parsed) && parsed >= 0) {
+              config.maxOutboundFullRelay = parsed;
+            }
+          }
           break;
         case "maxconnections":
         case "max-connections":
@@ -940,6 +995,15 @@ export async function loadConfig(
           break;
         case "maxoutbound":
           config.maxOutbound = parseInt(value, 10);
+          config.maxOutboundExplicit = true;
+          break;
+        case "maxoutboundfullrelay":
+          {
+            const parsed = parseInt(value, 10);
+            if (!Number.isNaN(parsed) && parsed >= 0) {
+              config.maxOutboundFullRelay = parsed;
+            }
+          }
           break;
         case "maxconnections":
           config.maxConnections = parseInt(value, 10);
@@ -1083,6 +1147,9 @@ export async function saveConfig(
   if (config.rpcUser) lines.push(`rpcuser=${config.rpcUser}`);
   if (config.rpcPassword) lines.push(`rpcpassword=${config.rpcPassword}`);
   if (config.maxOutbound) lines.push(`maxoutbound=${config.maxOutbound}`);
+  if (config.maxOutboundFullRelay !== undefined) {
+    lines.push(`maxoutboundfullrelay=${config.maxOutboundFullRelay}`);
+  }
   if (config.maxConnections) lines.push(`maxconnections=${config.maxConnections}`);
   if (config.bind) {
     for (const b of config.bind) lines.push(`bind=${b}`);
@@ -1696,6 +1763,13 @@ async function startNode(config: NodeConfig): Promise<void> {
   if (config.readyFd !== undefined) mergedConfig.readyFd = config.readyFd;
   // Core: the command line overrides the config file.
   if (config.fallbackfee !== undefined) mergedConfig.fallbackfee = config.fallbackfee;
+  if (config.maxOutboundExplicit) {
+    mergedConfig.maxOutbound = config.maxOutbound;
+    mergedConfig.maxOutboundExplicit = true;
+  }
+  if (config.maxOutboundFullRelay !== undefined) {
+    mergedConfig.maxOutboundFullRelay = config.maxOutboundFullRelay;
+  }
 
   // Core CWallet::Create: an amount ParseMoney refuses is an init error.
   let fallbackFeeSatKvB: number;
@@ -2073,10 +2147,12 @@ async function startNode(config: NodeConfig): Promise<void> {
     }
   }
 
+  const outboundLimits = resolvePeerManagerOutboundLimits(mergedConfig);
   const maxConnections = mergedConfig.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
-  const maxInbound = Math.max(0, maxConnections - mergedConfig.maxOutbound);
+  const maxInbound = Math.max(0, maxConnections - outboundLimits.maxOutbound);
   const peerManager = new PeerManager({
-    maxOutbound: mergedConfig.maxOutbound,
+    maxOutbound: outboundLimits.maxOutbound,
+    maxOutboundFullRelay: outboundLimits.maxOutboundFullRelay,
     maxInbound,
     params,
     bestHeight: bestBlock.height,

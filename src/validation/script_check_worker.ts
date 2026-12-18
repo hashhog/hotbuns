@@ -11,9 +11,10 @@
  */
 
 import {
-	decodePackedBatch,
+	decodePackedBatchToNative,
 	fromWireTx,
 	fromWireUtxo,
+	type DecodedNativeBatch,
 	type WireBatch,
 	type WireResultItem,
 	type WorkerIn,
@@ -31,17 +32,16 @@ import "../crypto/secp256k1_ffi.js";
 // input (see setInputSigCacheEnabled); skip the per-input key build.
 setInputSigCacheEnabled(false);
 
-function runBatch(msg: WireBatch): void {
+function runNativeBatch(msg: DecodedNativeBatch): void {
 	try {
-		const txs = msg.txs.map(fromWireTx);
-		const txUtxos = (msg.txUtxos ?? []).map((arr) => arr.map(fromWireUtxo));
+		const { txs, txUtxos, jobs } = msg;
 		const caches = new Map<
 			number,
 			{ sig: SigHashCache; tap: TaprootSigHashCache }
 		>();
-		const results: WireResultItem[] = new Array(msg.jobs.length);
-		for (let i = 0; i < msg.jobs.length; i++) {
-			const job = msg.jobs[i]!;
+		const results: WireResultItem[] = new Array(jobs.length);
+		for (let i = 0; i < jobs.length; i++) {
+			const job = jobs[i]!;
 			let cache = caches.get(job.txi);
 			if (!cache) {
 				cache = { sig: {}, tap: {} };
@@ -76,10 +76,27 @@ function runBatch(msg: WireBatch): void {
 	}
 }
 
+function runBatch(msg: WireBatch): void {
+	try {
+		runNativeBatch({
+			id: msg.id,
+			txs: msg.txs.map(fromWireTx),
+			txUtxos: (msg.txUtxos ?? []).map((arr) => arr.map(fromWireUtxo)),
+			jobs: msg.jobs,
+		});
+	} catch (e) {
+		postMessage({
+			kind: "crash",
+			id: msg.id,
+			error: e instanceof Error ? e.message : String(e),
+		} satisfies WorkerOut);
+	}
+}
+
 self.onmessage = (ev: MessageEvent<WorkerIn | ArrayBuffer>) => {
 	const data = ev.data;
 	if (data instanceof ArrayBuffer) {
-		runBatch(decodePackedBatch(data));
+		runNativeBatch(decodePackedBatchToNative(data));
 		return;
 	}
 	if (!data || data.kind === "stop") {
