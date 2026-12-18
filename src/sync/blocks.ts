@@ -946,6 +946,9 @@ export class BlockSync {
     };
   }
 
+  /** Optional shared ScriptExecutionCache (defaults to mempool's cache when wired). */
+  private scriptExecutionCache?: import("../validation/script_execution_cache.js").ScriptExecutionCache;
+
   /**
    * Wire the mempool reference used for refill-on-reorg.  Optional:
    * when not set, the connect path runs the same as before (no refill).
@@ -961,6 +964,19 @@ export class BlockSync {
     // never updates (a confirmed-spent coin stayed "unspent" there).
     // (Optional call only for test doubles that stub a few Mempool methods.)
     mempool.setUTXOManager?.(this.utxoManager);
+  }
+
+  /** Optional explicit ScriptExecutionCache override (otherwise shared from mempool). */
+  setScriptExecutionCache(
+    cache: import("../validation/script_execution_cache.js").ScriptExecutionCache,
+  ): void {
+    this.scriptExecutionCache = cache;
+  }
+
+  private getScriptExecutionCache():
+    | import("../validation/script_execution_cache.js").ScriptExecutionCache
+    | undefined {
+    return this.scriptExecutionCache ?? this.mempool?.getScriptExecutionCache?.();
   }
 
   /**
@@ -5886,6 +5902,7 @@ export class BlockSync {
           // relative lock (fail-open).
           getUTXOMTP: (coinHeight: number) =>
             this.headerSync.getCoinMedianTimePast(coinHeight),
+          scriptExecutionCache: this.getScriptExecutionCache(),
         }
       ).catch((err: unknown) => {
         if (err instanceof MissingAncestorHeaderError) {
@@ -6541,6 +6558,7 @@ export class BlockSync {
           // the 3 indexed headers 937974..937976.
           getUTXOMTP: (coinHeight: number) =>
             this.headerSync.getCoinMedianTimePast(coinHeight),
+          scriptExecutionCache: this.getScriptExecutionCache(),
         }
       ).catch((err: unknown) => {
         if (err instanceof MissingAncestorHeaderError) {

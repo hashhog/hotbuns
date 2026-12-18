@@ -271,6 +271,8 @@ class VerifyPool {
 		peakInFlightJobs = 0;
 		peakInFlightBytes = 0;
 		lastDispatchWorkers = 0;
+		totalDispatchedJobs = 0;
+		totalEncodedTxs = 0;
 
 		const jobs: ScriptCheckJob[] = [];
 		let qHead = 0;
@@ -310,6 +312,7 @@ class VerifyPool {
 			items: ScriptCheckJob[];
 			origIndices: number[];
 			bytes: number;
+			uniqueTxs: number;
 		} | null => {
 			if (cancelled || fault !== null) return null;
 			const items: ScriptCheckJob[] = [];
@@ -317,13 +320,14 @@ class VerifyPool {
 			const remaining = jobs.length - qHead;
 			if (remaining <= 0) return null;
 			// While the caller is still pushing, send only full batches; once
-			// closed, Core's nNow = max(1, min(nBatchSize, queue /
-			// (nTotal+nIdle+1))) splits the leftover across the pool so a
-			// 256-input block still uses all requested workers instead of two
-			// 128-job chunks.
+			// closed, divide remaining work across the currently-idle workers
+			// (instead of always dividing by total `nWorkers`, which shrank
+			// batches geometrically and shredded multi-input tail txs across
+			// many tiny batches).
 			let cap: number;
 			if (closed) {
-				const adaptive = Math.max(1, Math.ceil(remaining / nWorkers));
+				const slots = Math.max(1, idle.length);
+				const adaptive = Math.max(1, Math.ceil(remaining / slots));
 				cap = Math.min(SCRIPTCHECK_BATCH_SIZE, adaptive);
 			} else {
 				if (remaining < SCRIPTCHECK_BATCH_SIZE) return null;
@@ -338,8 +342,36 @@ class VerifyPool {
 					break;
 				}
 				const job = jobs[origIndex]!;
-				const add =
-					PACKED_JOB_BYTES + (inBatch.has(job.tx) ? 0 : txCost(job));
+				const isNewTx = !inBatch.has(job.tx);
+				// Avoid straddling a multi-input transaction across two worker
+				// batches when the whole tx fits inside a single batch: keeping
+				// its inputs together encodes/clones `tx` + `utxos` ONCE instead
+				// of duplicating the entire tx into two workers and lets the
+				// worker reuse SigHashCache / TaprootSigHashCache across all
+				// inputs. Only split a tx that itself exceeds SCRIPTCHECK_BATCH_SIZE
+				// or is the sole remaining tx (so e.g. a single 200-input tx
+				// still parallelizes across workers).
+				if (isNewTx) {
+					let txSpan = 1;
+					const spanLimit = Math.min(
+						jobs.length,
+						origIndex + SCRIPTCHECK_BATCH_SIZE + 1,
+					);
+					while (
+						origIndex + txSpan < spanLimit &&
+						jobs[origIndex + txSpan]!.tx === job.tx
+					) {
+						txSpan++;
+					}
+					if (items.length === 0) {
+						if (closed && txSpan > cap && txSpan <= SCRIPTCHECK_BATCH_SIZE) {
+							cap = txSpan;
+						}
+					} else if (txSpan <= SCRIPTCHECK_BATCH_SIZE && items.length + txSpan > cap) {
+						break;
+					}
+				}
+				const add = PACKED_JOB_BYTES + (isNewTx ? txCost(job) : 0);
 				if (items.length > 0 && bytes + add > budget) break;
 				bytes += add;
 				inBatch.add(job.tx);
@@ -348,7 +380,7 @@ class VerifyPool {
 				qHead++;
 			}
 			if (items.length === 0) return null;
-			return { items, origIndices, bytes };
+			return { items, origIndices, bytes, uniqueTxs: inBatch.size };
 		};
 
 		const onResult = (
@@ -404,6 +436,8 @@ class VerifyPool {
 				inFlightBatchesNow++;
 				inFlightJobs += batch.items.length;
 				inFlightBytes += batch.bytes;
+				totalDispatchedJobs += batch.items.length;
+				totalEncodedTxs += batch.uniqueTxs;
 				if (inFlightJobs > peakInFlightJobs) peakInFlightJobs = inFlightJobs;
 				if (inFlightBytes > peakInFlightBytes) peakInFlightBytes = inFlightBytes;
 				this.sendChunk(this.workers[w]!, batch.items)
@@ -423,6 +457,8 @@ class VerifyPool {
 			if (!closed || inFlightBatches > 0) return;
 			if (fault === null && !cancelled && qHead < jobs.length) return;
 			lastDispatchWorkers = used.size;
+			jobs.length = 0;
+			txBytes.clear();
 			const s = settle;
 			const f = fail;
 			settle = null;
@@ -514,6 +550,8 @@ let peakInFlightJobs = 0;
 let peakInFlightBytes = 0;
 let lastDispatchWorkers = 0;
 let inFlightBatchesNow = 0;
+let totalDispatchedJobs = 0;
+let totalEncodedTxs = 0;
 
 /** Batches posted to a worker whose result has not settled yet (tests). */
 export function scriptCheckInFlightBatches(): number {
@@ -532,10 +570,20 @@ export function scriptCheckLastDispatchWorkers(): number {
 	return lastDispatchWorkers;
 }
 
+export function scriptCheckTotalDispatchedJobs(): number {
+	return totalDispatchedJobs;
+}
+
+export function scriptCheckTotalEncodedTxs(): number {
+	return totalEncodedTxs;
+}
+
 export function scriptCheckResetStats(): void {
 	peakInFlightJobs = 0;
 	peakInFlightBytes = 0;
 	lastDispatchWorkers = 0;
+	totalDispatchedJobs = 0;
+	totalEncodedTxs = 0;
 }
 
 export async function shutdownScriptCheckPool(): Promise<void> {
@@ -687,6 +735,16 @@ export async function verifyScriptChecks(
 export interface ScriptCheckSession {
 	/** Queue one transaction's input checks (in block order). */
 	add(jobs: ScriptCheckJob[]): void;
+	/**
+	 * Queue all inputs of one transaction sharing a single `utxos` reference
+	 * without requiring callers to pre-build a per-input array.
+	 */
+	addTx(
+		tx: Transaction,
+		utxos: UTXOEntry[],
+		flags: number,
+		txidHex?: string,
+	): void;
 	/** Every job is queued: wait for the verdict. */
 	finish(): Promise<ScriptCheckResult>;
 	/** The block failed another check first: drop the jobs, quiesce. */
@@ -773,6 +831,21 @@ export function beginScriptChecks(
 			}
 			if (stream) feed();
 			else if (pending.length >= SCRIPTCHECK_BATCH_SIZE) void open();
+		},
+
+		addTx(
+			tx: Transaction,
+			utxos: UTXOEntry[],
+			flags: number,
+			txidHex?: string,
+		): void {
+			const nIn = tx.inputs.length;
+			if (nIn === 0) return;
+			const txJobs: ScriptCheckJob[] = new Array(nIn);
+			for (let i = 0; i < nIn; i++) {
+				txJobs[i] = { tx, inputIndex: i, utxos, flags, txidHex };
+			}
+			this.add(txJobs);
 		},
 
 		async finish(): Promise<ScriptCheckResult> {

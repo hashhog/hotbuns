@@ -71,6 +71,7 @@ import {
   type ScriptFlags,
 } from "../script/interpreter.js";
 import { getScriptFlagsForBlock } from "../consensus/connect_block.js";
+import { ScriptExecutionCache } from "../validation/script_execution_cache.js";
 
 /**
  * Core util/moneystr.cpp FormatMoney: BTC with 8 decimals, trailing zeros
@@ -1746,6 +1747,13 @@ export class Mempool {
    */
   private headerSync: import("../sync/headers.js").HeaderSync | null = null;
 
+  /**
+   * Whole-transaction script execution cache shared with BlockSync /
+   * ChainStateManager so ConnectBlock skips redundant worker verification for
+   * transactions already verified during mempool acceptance.
+   */
+  private scriptExecutionCache: ScriptExecutionCache;
+
   constructor(
     utxo: UTXOManager,
     params: ConsensusParams,
@@ -1781,6 +1789,17 @@ export class Mempool {
     this.rollingMinimumFeeRate = 0;
     this.blockSinceLastRollingFeeBump = false;
     this.lastRollingFeeUpdate = nowSeconds();
+    this.scriptExecutionCache = new ScriptExecutionCache();
+  }
+
+  /** Return the shared ScriptExecutionCache populated by mempool acceptance. */
+  getScriptExecutionCache(): ScriptExecutionCache {
+    return this.scriptExecutionCache;
+  }
+
+  /** Replace the ScriptExecutionCache instance (e.g. shared injection in tests). */
+  setScriptExecutionCache(cache: ScriptExecutionCache): void {
+    this.scriptExecutionCache = cache;
   }
 
   /**
@@ -2996,21 +3015,30 @@ export class Mempool {
       // deployment heights, not mainnet's. The tip is never one of the two
       // historic script_flag_exceptions blocks, so no hash is looked up.
       const tipHeight = this.tipHeight;
-      const consensusFlags = scriptFlagsFromBitmask(
-        getScriptFlagsForBlock(
-          this.params,
-          "",
-          tipHeight >= this.params.bip66Height,
-          tipHeight >= this.params.bip65Height,
-          tipHeight >= this.params.csvHeight,
-          tipHeight >= this.params.segwitHeight,
-        ),
+      const consensusFlagsMask = getScriptFlagsForBlock(
+        this.params,
+        "",
+        tipHeight >= this.params.bip66Height,
+        tipHeight >= this.params.bip65Height,
+        tipHeight >= this.params.csvHeight,
+        tipHeight >= this.params.segwitHeight,
       );
+      const consensusFlags = scriptFlagsFromBitmask(consensusFlagsMask);
       // Core CheckInputsFromMempoolAndCache under block flags reports
       // "block-script-verify-flag-failed (...)" (no standard-only flag set).
       const consensusResult = verifyAllInputs(consensusFlags, "block-script-verify-flag-failed");
       if (!consensusResult.ok) {
         return { accepted: false, error: consensusResult.reason };
+      }
+
+      // Populate ScriptExecutionCache with the exact consensus flag bitmask
+      // verified above (never on skipScripts, failure, testAccept, or coinbase).
+      if (!options?.testAccept && !isCoinbase(tx)) {
+        this.scriptExecutionCache.insert(
+          tx,
+          inputUtxos.map((u) => u.utxo),
+          consensusFlagsMask,
+        );
       }
     }
 

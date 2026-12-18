@@ -79,8 +79,8 @@ import {
 import {
   clampScriptThreads,
   beginScriptChecks,
-  type ScriptCheckJob,
 } from "../validation/script_check_queue.js";
+import type { ScriptExecutionCache } from "../validation/script_execution_cache.js";
 import type { UTXOEntry } from "../storage/database.js";
 import { UTXOManager, type SpentUTXO } from "../chain/utxo.js";
 import { isFinalTx } from "../mining/template.js";
@@ -322,6 +322,16 @@ export interface ConnectBlockOpts {
    * .cache.getBestBlock()` should wire this through.
    */
   utxoBestBlockHashHex?: string;
+
+  /**
+   * Optional whole-transaction script execution cache shared with Mempool.
+   * When supplied and scripts are enabled (`!skipScripts`), transactions whose
+   * `(wtxid, inputUTXOs)` already passed under a superset of `blockScriptFlags`
+   * skip redundant worker script verification while ALL non-script consensus
+   * checks (BIP-30, IsFinalTx, UTXO presence, coinbase maturity, BIP-68,
+   * MoneyRange, sigops, bad-cb-amount) still run unconditionally.
+   */
+  scriptExecutionCache?: ScriptExecutionCache;
 }
 
 // ─── Main helper ──────────────────────────────────────────────────────────────
@@ -369,6 +379,7 @@ export async function coreConnectBlockChecks(
     getUTXOMTP: getUTXOMTPRaw,
     genesisHashHex,
     utxoBestBlockHashHex,
+    scriptExecutionCache,
   } = opts;
 
   // BIP-68 coin-time provider, memoised per coin height for this block.
@@ -600,6 +611,11 @@ export async function coreConnectBlockChecks(
   const scriptChecks = skipScripts
     ? null
     : beginScriptChecks(effectiveScriptThreads, utxoManager.getMaxCacheBytes());
+  const uncachedScriptTxs: Array<{
+    tx: Transaction;
+    utxos: UTXOEntry[];
+    flags: number;
+  }> = [];
   try {
 
     for (let txIndex = 0; txIndex < block.transactions.length; txIndex++) {
@@ -706,24 +722,26 @@ export async function coreConnectBlockChecks(
           }
         }
 
-        // ── Script verification (skipped when skipScripts=true).
+        // ── Script verification (skipped when skipScripts=true or on a
+        //    consensus-safe ScriptExecutionCache hit).
         // Queue this tx's checks (CCheckQueueControl::Add); the verdict is read
         // at Wait() after the UTXO loop, matching Core CCheckQueue
         // (validation.cpp ConnectBlock). Per-tx Promise.all cannot parallelise
         // the common 1-input transaction.
         if (scriptChecks) {
-          const copied = inputUTXOs.slice();
-          const txJobs: ScriptCheckJob[] = [];
-          for (let i = 0; i < tx.inputs.length; i++) {
-            txJobs.push({
-              tx,
-              inputIndex: i,
-              utxos: copied,
-              flags: blockScriptFlags,
-              txidHex,
-            });
+          const scriptCached =
+            scriptExecutionCache !== undefined &&
+            scriptExecutionCache.has(tx, inputUTXOs, blockScriptFlags);
+          if (!scriptCached) {
+            scriptChecks.addTx(tx, inputUTXOs, blockScriptFlags, txidHex);
+            if (scriptExecutionCache !== undefined) {
+              uncachedScriptTxs.push({
+                tx,
+                utxos: inputUTXOs,
+                flags: blockScriptFlags,
+              });
+            }
           }
-          scriptChecks.add(txJobs);
         }
 
         // ── Spend inputs; collect undo data.
@@ -881,6 +899,14 @@ export async function coreConnectBlockChecks(
           ok: false,
           error: `Script verification failed in tx ${who} at height ${height}${errSuffix}`,
         };
+      }
+      // Populate ScriptExecutionCache ONLY after every check in this block
+      // (BIP-30, IsFinalTx, BIP-68, sigops, coinbase value, AND all scripts)
+      // has passed. A failed or rolled-back block never inserts anything here.
+      if (scriptExecutionCache !== undefined) {
+        for (const verified of uncachedScriptTxs) {
+          scriptExecutionCache.insert(verified.tx, verified.utxos, verified.flags);
+        }
       }
     }
 

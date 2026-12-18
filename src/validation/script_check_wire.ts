@@ -523,6 +523,114 @@ export function decodePackedBatch(buf: ArrayBuffer): WireBatch {
 	return { kind: "batch", id, txs, txUtxos, jobs };
 }
 
+export interface DecodedNativeBatch {
+	id: number;
+	txs: Transaction[];
+	txUtxos: UTXOEntry[][];
+	jobs: WireJob[];
+}
+
+/**
+ * Decode a packed batch straight into native `Transaction` + `UTXOEntry`
+ * instances with tight `Buffer` copies, skipping the intermediate `WireBatch`
+ * object graph (`decodePackedBatch` + `fromWireTx`/`fromWireUtxo`).
+ * Cuts per-batch worker isolate heap churn roughly in half while keeping every
+ * Buffer severed from the transferred ArrayBuffer (safe for FFI `ptr()`).
+ */
+export function decodePackedBatchToNative(buf: ArrayBuffer): DecodedNativeBatch {
+	const v = new DataView(buf);
+	const u8 = new Uint8Array(buf);
+	let o = 0;
+	const need = (n: number) => {
+		if (o + n > buf.byteLength) {
+			throw new Error("packed wire: truncated");
+		}
+	};
+	const rU32 = () => {
+		need(4);
+		const x = v.getUint32(o, true);
+		o += 4;
+		return x;
+	};
+	const rI32 = () => {
+		need(4);
+		const x = v.getInt32(o, true);
+		o += 4;
+		return x;
+	};
+	const rU8 = () => {
+		need(1);
+		const x = v.getUint8(o);
+		o += 1;
+		return x;
+	};
+	const rU64 = () => {
+		need(8);
+		const x = v.getBigUint64(o, true);
+		o += 8;
+		return x;
+	};
+	const rBuf = (n: number): Buffer => {
+		need(n);
+		const out = Buffer.allocUnsafe(n);
+		if (n > 0) out.set(u8.subarray(o, o + n));
+		o += n;
+		return out;
+	};
+	const rBytes = (): Buffer => rBuf(rU32());
+	const rTxid = (): Buffer => rBuf(32);
+
+	if (rU32() !== PACKED_MAGIC) {
+		throw new Error("packed wire: bad magic");
+	}
+	const id = rU32();
+	const nTx = rU32();
+	const txs: Transaction[] = new Array(nTx);
+	for (let i = 0; i < nTx; i++) {
+		const version = rI32();
+		const nIn = rU32();
+		const nOut = rU32();
+		const lockTime = rU32();
+		const inputs = new Array(nIn);
+		for (let j = 0; j < nIn; j++) {
+			const txid = rTxid();
+			const vout = rU32();
+			const scriptSig = rBytes();
+			const sequence = rU32();
+			const nWit = rU32();
+			const witness: Buffer[] = new Array(nWit);
+			for (let k = 0; k < nWit; k++) witness[k] = rBytes();
+			inputs[j] = { prevOut: { txid, vout }, scriptSig, sequence, witness };
+		}
+		const outputs = new Array(nOut);
+		for (let j = 0; j < nOut; j++) {
+			outputs[j] = { value: rU64(), scriptPubKey: rBytes() };
+		}
+		txs[i] = { version, inputs, outputs, lockTime };
+	}
+	const nGroups = rU32();
+	const txUtxos: UTXOEntry[][] = new Array(nGroups);
+	for (let i = 0; i < nGroups; i++) {
+		const n = rU32();
+		const arr: UTXOEntry[] = new Array(n);
+		for (let j = 0; j < n; j++) {
+			arr[j] = {
+				height: rU32(),
+				coinbase: rU8() !== 0,
+				amount: rU64(),
+				scriptPubKey: rBytes(),
+			};
+		}
+		txUtxos[i] = arr;
+	}
+	const nJobs = rU32();
+	const jobs: WireJob[] = new Array(nJobs);
+	for (let i = 0; i < nJobs; i++) {
+		jobs[i] = { txi: rU32(), inputIndex: rU32(), flags: rU32() };
+	}
+	return { id, txs, txUtxos, jobs };
+}
+
 /** In-flight wire budget: 1–8 MiB, and never more than a quarter of dbcache. */
 export function scriptCheckWireBudget(cacheBytes?: number): number {
 	if (typeof cacheBytes === "number" && cacheBytes > 0) {

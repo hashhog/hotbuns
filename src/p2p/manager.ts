@@ -161,6 +161,13 @@ export interface PeerManagerConfig {
    */
   handshakeTimeoutMs?: number;
   /**
+   * Outbound VERSION/VERACK handshake deadline in ms (default:
+   * {@link OUTBOUND_HANDSHAKE_TIMEOUT_MS}, 20s). Outbound peers that connect
+   * TCP without completing VERACK within this deadline are disconnected
+   * promptly and replaced via immediate refill.
+   */
+  outboundHandshakeTimeoutMs?: number;
+  /**
    * Whether prune mode is enabled (--prune > 0).  Note: this does NOT gate
    * NODE_NETWORK_LIMITED advertisement.  Core advertises NODE_NETWORK_LIMITED
    * UNCONDITIONALLY for full nodes (init.cpp:863 base g_local_services =
@@ -440,6 +447,17 @@ export const MAX_OUTBOUND_FULL_RELAY = 8;
 
 /** Maximum outbound block-relay-only connections. */
 export const MAX_OUTBOUND_BLOCK_RELAY = 2;
+
+/**
+ * Outbound VERSION/VERACK handshake deadline (ms).
+ * Any outbound peer that establishes TCP without completing VERACK within this
+ * window is disconnected and immediately replaced so it cannot occupy a
+ * full-relay or block-relay slot unseen by getpeerinfo.
+ */
+export const OUTBOUND_HANDSHAKE_TIMEOUT_MS = 20_000;
+
+/** Bounded parallel dial concurrency for outbound refill batches. */
+export const OUTBOUND_DIAL_CONCURRENCY = 4;
 
 /** Maximum anchor connections to persist. */
 export const MAX_BLOCK_RELAY_ONLY_ANCHORS = 2;
@@ -737,6 +755,10 @@ export class PeerManager {
   /** Connection type of each in-flight dial in connectingPeers (so feeler and
    *  block-relay dials do not consume full-relay outbound slot budget). */
   private connectingPeerTypes: Map<string, ConnectionType>;
+  /** Per-peer outbound pre-VERACK handshake deadline timers. */
+  private outboundHandshakeTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  /** Timestamp when each outbound peer entered pre-VERACK handshaking. */
+  private outboundHandshakeStartedAt: Map<string, number> = new Map();
   /** Coalesced immediate refill timer triggered on outbound peer disconnect. */
   private refillTimer: ReturnType<typeof setTimeout> | null = null;
   /** True while a fillConnections() pass is currently running. */
@@ -967,6 +989,7 @@ export class PeerManager {
       port: config.port ?? config.params.defaultPort,
       bind: config.bind,
       handshakeTimeoutMs: config.handshakeTimeoutMs,
+      outboundHandshakeTimeoutMs: config.outboundHandshakeTimeoutMs,
       // Retained for prune-mode behavior generally; it no longer gates the
       // NODE_NETWORK_LIMITED service bit (advertised unconditionally for this
       // full node via params.services = 0x409, per Core init.cpp:863/1950).
@@ -1588,6 +1611,13 @@ export class PeerManager {
     }
     this.refillPending = false;
 
+    // Clear all outbound pre-VERACK handshake deadline timers
+    for (const timer of this.outboundHandshakeTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.outboundHandshakeTimers.clear();
+    this.outboundHandshakeStartedAt.clear();
+
     // Stop maintenance loop
     if (this.maintainInterval) {
       clearInterval(this.maintainInterval);
@@ -1749,7 +1779,10 @@ export class PeerManager {
       // direct-IPv6 from the node's perspective (no proxy hop).
       proxyManager: this.proxyManager ?? undefined,
       networkType,
-      handshakeTimeoutMs: this.config.handshakeTimeoutMs,
+      handshakeTimeoutMs:
+        connectionType === "inbound"
+          ? this.config.handshakeTimeoutMs
+          : this.getOutboundHandshakeTimeoutMs(),
       // Core ExpectServicesFromConn: only connections WE picked for relay
       // (outbound full-relay / block-relay) must offer NODE_NETWORK|WITNESS.
       // Manual connections (-connect pins, addnode) and feelers are exempt,
@@ -1830,6 +1863,10 @@ export class PeerManager {
         await peer.connect(/* useV2 */ false);
       }
 
+      if (peer.state === "disconnected") {
+        throw new Error(`Peer ${key} disconnected before handshake`);
+      }
+
       this.peers.set(key, peer);
       this.lastActivity.set(key, Date.now());
 
@@ -1846,6 +1883,11 @@ export class PeerManager {
         const netGroup = this.getNetGroupForAddr(host);
         this.outboundNetGroups.add(netGroup);
       }
+
+      // Enforce outbound VERSION/VERACK handshake deadline so a TCP-connected
+      // peer that stalls pre-VERACK cannot hold an outbound slot unseen by
+      // getpeerinfo.
+      this.armOutboundHandshakeGuard(key, peer, connectionType);
 
       // Add or update known address
       const now = Date.now();
@@ -1888,6 +1930,7 @@ export class PeerManager {
    * Disconnect a peer by key, optionally banning them.
    */
   disconnectPeer(key: string, ban?: boolean, reason?: string): void {
+    this.clearOutboundHandshakeGuard(key);
     const peer = this.peers.get(key);
     if (peer) {
       const priorConnType = this.peerConnectionType.get(key);
@@ -2309,6 +2352,9 @@ export class PeerManager {
     // book is still empty 60s in, fall through to the curated fixed seeds.
     // Falls THROUGH after DNS — never replaces it (Core net.cpp:2616-2643).
     this.maybeAddFixedSeeds();
+
+    // Reap any outbound peer stuck pre-VERACK past its handshake deadline
+    this.evictStalledOutboundHandshakes();
 
     // Evict peers with high ban scores
     for (const [key, info] of this.knownAddresses) {
@@ -2815,8 +2861,169 @@ export class PeerManager {
     }
   }
 
+  private getOutboundHandshakeTimeoutMs(): number {
+    return (
+      this.config.outboundHandshakeTimeoutMs ??
+      this.config.handshakeTimeoutMs ??
+      OUTBOUND_HANDSHAKE_TIMEOUT_MS
+    );
+  }
+
+  private clearOutboundHandshakeGuard(key: string): void {
+    const timer = this.outboundHandshakeTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.outboundHandshakeTimers.delete(key);
+    }
+    this.outboundHandshakeStartedAt.delete(key);
+  }
+
+  private armOutboundHandshakeGuard(
+    key: string,
+    peer: Peer,
+    connectionType: ConnectionType,
+  ): void {
+    if (connectionType === "inbound" || connectionType === "feeler") return;
+    if (peer.state === "connected" || peer.handshakeComplete) return;
+    this.clearOutboundHandshakeGuard(key);
+    const timeoutMs = this.getOutboundHandshakeTimeoutMs();
+    this.outboundHandshakeStartedAt.set(key, Date.now());
+    const timer = setTimeout(() => {
+      this.outboundHandshakeTimers.delete(key);
+      const current = this.peers.get(key);
+      if (
+        current === peer &&
+        current.state !== "connected" &&
+        current.state !== "disconnected" &&
+        !current.handshakeComplete
+      ) {
+        this.outboundHandshakeStartedAt.delete(key);
+        console.log(
+          `Outbound handshake timeout (${timeoutMs}ms): disconnecting stalled pre-VERACK peer ${key}`,
+        );
+        this.disconnectPeer(key, false, "outbound handshake timeout");
+      }
+    }, timeoutMs);
+    this.outboundHandshakeTimers.set(key, timer);
+  }
+
+  /**
+   * Disconnect any outbound full-relay / block-relay peer that remains
+   * pre-VERACK past the outbound handshake deadline so it cannot hold a slot
+   * unseen by getpeerinfo.
+   */
+  private evictStalledOutboundHandshakes(now: number = Date.now()): void {
+    const timeoutMs = this.getOutboundHandshakeTimeoutMs();
+    const stalledKeys: string[] = [];
+    for (const [key, connType] of this.peerConnectionType) {
+      if (connType !== "full_relay" && connType !== "block_relay") continue;
+      const peer = this.peers.get(key);
+      if (!peer || peer.state === "connected" || peer.state === "disconnected") {
+        continue;
+      }
+      const startedAt = this.outboundHandshakeStartedAt.get(key) ?? peer.connectedTime;
+      if (now - startedAt >= timeoutMs) {
+        stalledKeys.push(key);
+      }
+    }
+    for (const key of stalledKeys) {
+      console.log(
+        `Outbound handshake deadline exceeded: disconnecting stalled pre-VERACK peer ${key}`,
+      );
+      this.disconnectPeer(key, false, "outbound handshake timeout");
+    }
+  }
+
+  /**
+   * Dial outbound candidates concurrently in bounded parallel batches using
+   * Promise.allSettled so one TCP-SYN blackhole never head-of-line blocks
+   * filling the remaining outbound slots. Preserves per-netgroup diversity
+   * across concurrent dials via `reservedNetGroups`.
+   */
+  private async dialOutboundCandidatesConcurrent(
+    needed: number,
+    candidates: PeerInfo[],
+    connType: "full_relay" | "block_relay",
+  ): Promise<void> {
+    const concurrency = Math.min(needed, OUTBOUND_DIAL_CONCURRENCY);
+    if (concurrency <= 0 || candidates.length === 0) return;
+
+    let nextIdx = 0;
+    let connected = 0;
+    let inFlight = 0;
+    const reservedNetGroups = new Set<string>();
+
+    const nextCandidate = (): {
+      info: PeerInfo;
+      dialable: { host: string; networkType: NetworkType };
+      netGroup: string;
+      local: boolean;
+    } | null => {
+      while (nextIdx < candidates.length) {
+        if (!this.running || !this.networkActive) return null;
+        if (connected + inFlight >= needed) return null;
+        const info = candidates[nextIdx++]!;
+
+        // BUG-5: resolve into a dialable string + network type. Already
+        // gated by getCandidateAddresses, but keep this explicit so future
+        // refactors can't bypass the proxy dispatch.
+        const dialable = this.resolveDialable(info);
+        if (!dialable) continue;
+
+        // Check network group diversity (use original host so legacy
+        // /16 + ASN bucketing keep their semantics).
+        const local = isLocalAddress(info.host);
+        const netGroup = this.getNetGroupForAddr(info.host);
+        if (
+          !local &&
+          (this.outboundNetGroups.has(netGroup) || reservedNetGroups.has(netGroup))
+        ) {
+          continue;
+        }
+        if (!local) {
+          reservedNetGroups.add(netGroup);
+        }
+        return { info, dialable, netGroup, local };
+      }
+      return null;
+    };
+
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const pick = nextCandidate();
+        if (!pick) return;
+        inFlight++;
+        try {
+          await this.connectPeer(
+            pick.dialable.host,
+            pick.info.port,
+            connType,
+            pick.dialable.networkType,
+          );
+          connected++;
+        } catch {
+          // Connection failed, try next candidate
+        } finally {
+          inFlight--;
+          if (!pick.local) {
+            reservedNetGroups.delete(pick.netGroup);
+          }
+        }
+      }
+    };
+
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < concurrency; i++) {
+      workers.push(worker());
+    }
+    await Promise.allSettled(workers);
+  }
+
   private async fillConnectionsInner(): Promise<void> {
     if (!this.running || !this.networkActive) return;
+
+    // Reap stalled pre-VERACK outbound peers before counting occupied slots.
+    this.evictStalledOutboundHandshakes();
 
     // Connect-only mode (`-connect`): dial ONLY the pinned peers and never
     // touch anchors / addrman candidates / DNS-derived addresses. Mirrors
@@ -2893,74 +3100,19 @@ export class PeerManager {
       }
     }
 
-    // Second priority: Fill full-relay slots
+    // Second priority: Fill full-relay slots concurrently in bounded batches
+    // so a single TCP-SYN blackhole candidate cannot stall replacement dials.
     const neededFullRelay = maxFullRelay - fullRelayCount - pendingFullRelay;
     if (neededFullRelay > 0) {
       const candidates = this.getCandidateAddresses(Math.max(neededFullRelay * 4, 16));
-      let connected = 0;
-
-      for (const info of candidates) {
-        if (!this.running || !this.networkActive) break;
-        if (connected >= neededFullRelay) break;
-
-        // BUG-5: resolve into a dialable string + network type.  Already
-        // gated by getCandidateAddresses, but keep this explicit so future
-        // refactors can't bypass the proxy dispatch.
-        const dialable = this.resolveDialable(info);
-        if (!dialable) continue;
-
-        // Check network group diversity (use original host so legacy
-        // /16 + ASN bucketing keep their semantics).
-        const netGroup = this.getNetGroupForAddr(info.host);
-        if (this.outboundNetGroups.has(netGroup)) {
-          continue;
-        }
-
-        try {
-          await this.connectPeer(
-            dialable.host,
-            info.port,
-            "full_relay",
-            dialable.networkType
-          );
-          connected++;
-        } catch {
-          // Connection failed, try next
-        }
-      }
+      await this.dialOutboundCandidatesConcurrent(neededFullRelay, candidates, "full_relay");
     }
 
-    // Third priority: Fill block-relay slots
+    // Third priority: Fill block-relay slots concurrently in bounded batches.
     const neededBlockRelay = maxBlockRelay - blockRelayCount - pendingBlockRelay;
     if (neededBlockRelay > 0) {
       const candidates = this.getCandidateAddresses(Math.max(neededBlockRelay * 4, 8));
-      let connected = 0;
-
-      for (const info of candidates) {
-        if (!this.running || !this.networkActive) break;
-        if (connected >= neededBlockRelay) break;
-
-        const dialable = this.resolveDialable(info);
-        if (!dialable) continue;
-
-        // Check network group diversity
-        const netGroup = this.getNetGroupForAddr(info.host);
-        if (this.outboundNetGroups.has(netGroup)) {
-          continue;
-        }
-
-        try {
-          await this.connectPeer(
-            dialable.host,
-            info.port,
-            "block_relay",
-            dialable.networkType
-          );
-          connected++;
-        } catch {
-          // Connection failed, try next
-        }
-      }
+      await this.dialOutboundCandidatesConcurrent(neededBlockRelay, candidates, "block_relay");
     }
   }
 
@@ -3232,6 +3384,7 @@ export class PeerManager {
    */
   private handlePeerDisconnect(peer: Peer, _error?: Error): void {
     const key = `${peer.host}:${peer.port}`;
+    this.clearOutboundHandshakeGuard(key);
 
     // Fold this peer's final byte tallies into the node-global cumulative
     // counters before dropping it, so getnettotals (getTotalBytesRecv/Sent)
@@ -3296,6 +3449,7 @@ export class PeerManager {
    */
   private handleHandshakeComplete(peer: Peer): void {
     const key = `${peer.host}:${peer.port}`;
+    this.clearOutboundHandshakeGuard(key);
     this.lastActivity.set(key, Date.now());
 
     // Update known address with peer's services
