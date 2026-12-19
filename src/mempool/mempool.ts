@@ -1692,6 +1692,9 @@ export class Mempool {
   /** Lazy min-heap of cluster tail-chunk feerates for O(log N) eviction picks. */
   private tailChunkHeap: Array<{ feeRate: number; clusterId: string; cluster: Cluster }>;
 
+  /** Whether cluster union-find has un-repaired removals/insertions and must be rebuilt. */
+  private clustersDirty: boolean;
+
   /** Whether cluster cache needs to be rebuilt. */
   private clusterCacheDirty: boolean;
   /**
@@ -1782,6 +1785,7 @@ export class Mempool {
     this.clusters = new UnionFind();
     this.clusterCache = new Map();
     this.tailChunkHeap = [];
+    this.clustersDirty = false;
     this.clusterCacheDirty = false;
     this.notificationEmitter = notificationEmitter;
     this.mempoolSequence = 0n;
@@ -1966,7 +1970,8 @@ export class Mempool {
 
     const txid = getTxId(tx);
     const txidHex = txid.toString("hex");
-    const wtxidHex = getWTxId(tx).toString("hex");
+    const wtxid = getWTxId(tx);
+    const wtxidHex = wtxid.toString("hex");
 
     // 2. Mempool duplicate detection: Core checks both (a) exact wtxid match
     //    → "txn-already-in-mempool", and (b) same nonwitness data (= same txid)
@@ -3095,6 +3100,7 @@ export class Mempool {
     const entry: MempoolEntry = {
       tx,
       txid,
+      wtxid,
       fee,
       feeRate,
       vsize,
@@ -3120,7 +3126,7 @@ export class Mempool {
     // Add to mempool
     this.recordEntryOrder(txidHex, entry);
     this.entries.set(txidHex, entry);
-    this.indexWtxid(txidHex, tx);
+    this.indexWtxid(txidHex, tx, wtxid);
     this.currentSize += vsize;
     this.trackEntryAdded(tx, vsize);
 
@@ -3248,7 +3254,8 @@ export class Mempool {
     this.currentSize -= entry.vsize;
     this.trackEntryRemoved(entry.tx, entry.vsize);
 
-    // Mark cluster cache as dirty
+    // Mark union-find and cluster cache as dirty
+    this.clustersDirty = true;
     this.clusterCacheDirty = true;
 
     // Emit notification for ZMQ
@@ -3273,6 +3280,11 @@ export class Mempool {
    */
   removeForBlock(block: Block): void {
     const confirmedTxids = new Set<string>();
+    const removedConfirmed: Array<[string, MempoolEntry]> = [];
+    const affectedSeeds = new Set<string>();
+    const touchedClusterRoots = new Set<string>();
+    const unionFindStaleOnEntry = this.clustersDirty || this.clusterCacheDirty;
+    let canUpdateClusterCache = !unionFindStaleOnEntry && this.clusterCache.size > 0;
 
     // First, collect all confirmed txids and remove them
     for (const tx of block.transactions) {
@@ -3291,6 +3303,9 @@ export class Mempool {
       // Remove the transaction (but not its dependents yet - they may also be confirmed)
       const entry = this.entries.get(txidHex);
       if (entry) {
+        touchedClusterRoots.add(this.clusters.find(txidHex));
+        removedConfirmed.push([txidHex, entry]);
+
         // Remove outpoint index entries
         for (const input of entry.tx.inputs) {
           const outpointKey = `${input.prevOut.txid.toString("hex")}:${input.prevOut.vout}`;
@@ -3303,6 +3318,27 @@ export class Mempool {
         this.unindexWtxid(txidHex);
         this.currentSize -= entry.vsize;
         this.trackEntryRemoved(entry.tx, entry.vsize);
+      }
+    }
+
+    // Detach confirmed transactions directly from their surviving neighbors in
+    // O(|confirmed_edges|) instead of scanning all remaining this.entries.
+    for (const [removedHex, removedEntry] of removedConfirmed) {
+      for (const parentTxidHex of removedEntry.dependsOn) {
+        if (confirmedTxids.has(parentTxidHex)) continue;
+        const parent = this.entries.get(parentTxidHex);
+        if (parent) {
+          parent.spentBy.delete(removedHex);
+          affectedSeeds.add(parentTxidHex);
+        }
+      }
+      for (const childTxidHex of removedEntry.spentBy) {
+        if (confirmedTxids.has(childTxidHex)) continue;
+        const child = this.entries.get(childTxidHex);
+        if (child) {
+          child.dependsOn.delete(removedHex);
+          affectedSeeds.add(childTxidHex);
+        }
       }
     }
 
@@ -3324,6 +3360,15 @@ export class Mempool {
 
     // Remove conflicting transactions (with their dependents)
     for (const txidHex of conflictingTxids) {
+      if (this.entries.has(txidHex)) {
+        const root = this.clusters.find(txidHex);
+        touchedClusterRoots.add(root);
+        for (const memberHex of this.clusters.membersOfRoot(root)) {
+          if (memberHex !== txidHex && this.entries.has(memberHex)) {
+            affectedSeeds.add(memberHex);
+          }
+        }
+      }
       const txid = Buffer.from(txidHex, "hex");
       // Conflicted-out txs also drop their delta (Core removeConflicts ->
       // ClearPrioritisation). Other removal reasons (RBF replace, size-limit
@@ -3333,28 +3378,96 @@ export class Mempool {
       this.removeTransaction(txid, true);
     }
 
-    // Update dependency tracking for remaining transactions
-    for (const [txidHex, entry] of this.entries) {
-      // Remove confirmed parents from dependsOn
-      for (const parentTxidHex of entry.dependsOn) {
-        if (confirmedTxids.has(parentTxidHex)) {
-          entry.dependsOn.delete(parentTxidHex);
-        }
-      }
-
-      // Remove confirmed children from spentBy
-      for (const childTxidHex of entry.spentBy) {
-        if (confirmedTxids.has(childTxidHex)) {
-          entry.spentBy.delete(childTxidHex);
-        }
-      }
+    // Recalculate ancestor/descendant stats only for surviving connected
+    // components touched by confirmed or conflicting removals.
+    const affectedComponent = this.recalculateAffectedStats(affectedSeeds);
+    for (const txidHex of affectedComponent) {
+      touchedClusterRoots.add(this.clusters.find(txidHex));
     }
 
-    // Recalculate cached stats for all remaining entries
-    this.recalculateAllStats();
+    // Incrementally update UnionFind (and clusterCache when clean) only for
+    // clusters touched by removed/conflicting transactions, avoiding O(|mempool|)
+    // rebuilds inside ConnectTip when the union-find was clean on entry. When
+    // earlier removals (RBF, expire, removeTransaction, etc.) left the cluster
+    // state dirty/stale before this call, fall back to rebuildClusters() so
+    // untouched clusters are re-derived from the surviving entries.
+    if (this.entries.size === 0) {
+      this.clusters.clear();
+      this.clusterCache.clear();
+      this.tailChunkHeap.length = 0;
+      this.clusterUsageCorrection = 0;
+      this.clusterJoinsSinceRebuild = 0;
+      this.clustersDirty = false;
+      this.clusterCacheDirty = false;
+    } else if (unionFindStaleOnEntry) {
+      this.rebuildClusters();
+    } else if (touchedClusterRoots.size > 0) {
+      const survivingSet = new Set<string>();
+      for (const root of touchedClusterRoots) {
+        if (canUpdateClusterCache) {
+          const oldCluster = this.clusterCache.get(root);
+          if (oldCluster) {
+            this.clusterCache.delete(root);
+            this.clusterUsageCorrection -= coreClusterUsageCorrection(
+              oldCluster.txids.size,
+              oldCluster.linearization.chunks.length
+            );
+          } else {
+            canUpdateClusterCache = false;
+            this.clusterCacheDirty = true;
+          }
+        }
 
-    // Rebuild cluster structure from scratch
-    this.rebuildClusters();
+        const oldMembers = Array.from(this.clusters.membersOfRoot(root));
+        for (const id of oldMembers) {
+          this.clusters.remove(id);
+          if (this.entries.has(id)) {
+            survivingSet.add(id);
+          }
+        }
+      }
+
+      for (const id of affectedComponent) {
+        if (this.entries.has(id)) {
+          this.clusters.remove(id);
+          survivingSet.add(id);
+        }
+      }
+
+      if (survivingSet.size > 0) {
+        for (const id of survivingSet) {
+          this.clusters.makeSet(id);
+        }
+        for (const id of survivingSet) {
+          const entry = this.entries.get(id)!;
+          for (const parentTxidHex of entry.dependsOn) {
+            if (this.entries.has(parentTxidHex)) {
+              this.clusters.union(id, parentTxidHex);
+            }
+          }
+        }
+        if (canUpdateClusterCache) {
+          const subClusters = new Map<string, Set<string>>();
+          for (const id of survivingSet) {
+            const subRoot = this.clusters.find(id);
+            let set = subClusters.get(subRoot);
+            if (!set) {
+              set = new Set();
+              subClusters.set(subRoot, set);
+            }
+            set.add(id);
+          }
+          for (const [subRoot, subTxids] of subClusters) {
+            this.buildCachedCluster(subRoot, subTxids, true);
+          }
+        }
+      }
+
+      this.clustersDirty = false;
+      if (canUpdateClusterCache) {
+        this.clusterCacheDirty = false;
+      }
+    }
 
     // After a block is connected, reset rolling fee decay timer and set the
     // blockSinceLastRollingFeeBump flag so that GetMinFee() will apply decay
@@ -3365,6 +3478,70 @@ export class Mempool {
   }
 
   /**
+   * Recalculate cached ancestor/descendant stats only for the surviving
+   * connected components reachable from `seeds` via dependsOn/spentBy edges.
+   * Produces bit-identical stats to recalculateAllStats() for every entry in
+   * `this.entries` while avoiding O(|mempool|) scans over untouched singletons.
+   */
+  private recalculateAffectedStats(seeds: Set<string>): Set<string> {
+    const component = new Set<string>();
+    if (seeds.size === 0) return component;
+
+    const queue: string[] = [];
+    for (const txidHex of seeds) {
+      if (this.entries.has(txidHex) && !component.has(txidHex)) {
+        component.add(txidHex);
+        queue.push(txidHex);
+      }
+    }
+
+    for (let head = 0; head < queue.length; head++) {
+      const txidHex = queue[head]!;
+      const entry = this.entries.get(txidHex);
+      if (!entry) continue;
+      for (const parentTxidHex of entry.dependsOn) {
+        if (this.entries.has(parentTxidHex) && !component.has(parentTxidHex)) {
+          component.add(parentTxidHex);
+          queue.push(parentTxidHex);
+        }
+      }
+      for (const childTxidHex of entry.spentBy) {
+        if (this.entries.has(childTxidHex) && !component.has(childTxidHex)) {
+          component.add(childTxidHex);
+          queue.push(childTxidHex);
+        }
+      }
+    }
+
+    for (const txidHex of component) {
+      const entry = this.entries.get(txidHex)!;
+      entry.ancestorCount = 1;
+      entry.ancestorSize = entry.vsize;
+      entry.descendantCount = 1;
+      entry.descendantSize = entry.vsize;
+    }
+
+    for (const txidHex of component) {
+      const entry = this.entries.get(txidHex)!;
+      if (entry.dependsOn.size === 0) continue;
+      const ancestors = this.getAncestorSet(entry.dependsOn);
+      let ancestorSize = entry.vsize;
+      for (const ancestorTxidHex of ancestors) {
+        const ancestor = this.entries.get(ancestorTxidHex);
+        if (ancestor) {
+          ancestorSize += ancestor.vsize;
+          ancestor.descendantCount += 1;
+          ancestor.descendantSize += entry.vsize;
+        }
+      }
+      entry.ancestorCount = ancestors.size + 1;
+      entry.ancestorSize = ancestorSize;
+    }
+
+    return component;
+  }
+
+  /**
    * Rebuild the cluster union-find structure from scratch.
    * Called after bulk operations like removeForBlock.
    */
@@ -3372,6 +3549,8 @@ export class Mempool {
     this.clusters.clear();
     this.clusterCache.clear();
     this.tailChunkHeap.length = 0;
+    this.clusterUsageCorrection = 0;
+    this.clusterJoinsSinceRebuild = 0;
 
     // Create singleton sets for all remaining transactions
     for (const txidHex of this.entries.keys()) {
@@ -3387,6 +3566,7 @@ export class Mempool {
       }
     }
 
+    this.clustersDirty = false;
     this.clusterCacheDirty = true;
   }
 
@@ -3869,9 +4049,11 @@ export class Mempool {
       const fee = 0n;
       const feeRate = 0;
 
+      const wtxid = getWTxId(tx);
       const entry: MempoolEntry = {
         tx,
         txid,
+        wtxid,
         fee,
         feeRate,
         vsize,
@@ -3893,8 +4075,9 @@ export class Mempool {
 
       this.recordEntryOrder(txidHex, entry);
       this.entries.set(txidHex, entry);
+      this.clustersDirty = true;
       this.clusterCacheDirty = true;
-      this.indexWtxid(txidHex, tx);
+      this.indexWtxid(txidHex, tx, wtxid);
       this.currentSize += vsize;
       this.trackEntryAdded(tx, vsize);
 
@@ -4029,8 +4212,8 @@ export class Mempool {
    * Register a pool entry in the wtxid index. Called at every `entries.set`.
    * Computes the wtxid once, on admission, instead of once per announcement.
    */
-  private indexWtxid(txidHex: string, tx: Transaction): void {
-    const wtxid = getWTxId(tx);
+  private indexWtxid(txidHex: string, tx: Transaction, precomputedWtxid?: Buffer): void {
+    const wtxid = precomputedWtxid ?? getWTxId(tx);
     const wtxidHex = wtxid.toString("hex");
     const entry = this.entries.get(txidHex);
     if (entry) {
@@ -4638,7 +4821,7 @@ export class Mempool {
    * Remove a transaction from the mempool without removing dependents.
    * Used internally by RBF when we're removing all conflicts at once.
    */
-  private removeTransactionInternal(txid: Buffer): void {
+  private removeTransactionInternal(txid: Buffer, callerRepairsCluster: boolean = false): void {
     const txidHex = txid.toString("hex");
     const entry = this.entries.get(txidHex);
 
@@ -4676,6 +4859,11 @@ export class Mempool {
     this.unindexWtxid(txidHex);
     this.currentSize -= entry.vsize;
     this.trackEntryRemoved(entry.tx, entry.vsize);
+
+    if (!callerRepairsCluster) {
+      this.clustersDirty = true;
+      this.clusterCacheDirty = true;
+    }
   }
 
   /**
@@ -4941,7 +5129,7 @@ export class Mempool {
       for (const txidHex of worstChunkTxids) {
         if (this.entries.has(txidHex)) {
           const entry = this.entries.get(txidHex)!;
-          this.removeTransactionInternal(entry.txid);
+          this.removeTransactionInternal(entry.txid, true);
         }
       }
 
@@ -5090,6 +5278,7 @@ export class Mempool {
     this.clusters.clear();
     this.clusterCache.clear();
     this.tailChunkHeap.length = 0;
+    this.clustersDirty = false;
     this.clusterCacheDirty = false;
     // Reset rolling fee state.
     this.rollingMinimumFeeRate = 0;

@@ -27,16 +27,16 @@
  *   Separate runs with incomparable flag masks are NEVER bitwise-OR'd together.
  *
  * Memory bound:
- *   Default capacity is 50,000 entries (~6 MiB total heap, well under 8 MiB)
- *   with O(1) FIFO circular-ring eviction.
+ *   Default capacity is 250,000 entries (~28 MiB total heap, 2.5x a 100k-tx
+ *   mainnet mempool) with O(1) Map insertion-order LRU eviction.
  */
 
 import { createHash, randomBytes } from "crypto";
 import type { UTXOEntry } from "../storage/database.js";
 import { getWTxId, ScriptFlags, type Transaction } from "./tx.js";
 
-/** Default bounded capacity matching Core/hotbuns SigCache scale (< 8 MiB). */
-export const DEFAULT_SCRIPT_EXECUTION_CACHE_MAX_ENTRIES = 50_000;
+/** Default bounded capacity sized above a 100k-tx mainnet mempool (~28 MiB). */
+export const DEFAULT_SCRIPT_EXECUTION_CACHE_MAX_ENTRIES = 250_000;
 
 /**
  * Exhaustive bitmask of monotonic consensus ScriptFlags supported by
@@ -63,8 +63,6 @@ export type ScriptCacheUTXO = Pick<UTXOEntry, "amount" | "scriptPubKey">;
 
 export class ScriptExecutionCache {
   private readonly cache = new Map<string, number>();
-  private ring: string[] = [];
-  private ringHead = 0;
   private readonly maxEntries: number;
   readonly nonce: Buffer;
 
@@ -142,7 +140,13 @@ export class ScriptExecutionCache {
     if (key === null) return false;
     const verifiedFlags = this.cache.get(key);
     if (verifiedFlags === undefined) return false;
-    return (verifiedFlags & requiredFlags) === requiredFlags;
+    if ((verifiedFlags & requiredFlags) !== requiredFlags) {
+      return false;
+    }
+    // O(1) LRU recency refresh using JS Map insertion order.
+    this.cache.delete(key);
+    this.cache.set(key, verifiedFlags);
+    return true;
   }
 
   /**
@@ -162,23 +166,21 @@ export class ScriptExecutionCache {
 
     const existing = this.cache.get(key);
     if (existing !== undefined) {
-      // Already covered by a single-run superset? Keep existing.
-      if ((existing & verifiedFlags) === verifiedFlags) {
-        return true;
-      }
-      // Replace with this single run's mask — NEVER bitwise-OR incomparable
+      // Already covered by a single-run superset? Keep existing and refresh LRU.
+      const nextFlags =
+        (existing & verifiedFlags) === verifiedFlags ? existing : verifiedFlags;
+      // Replace with a single run's mask — NEVER bitwise-OR incomparable
       // runs (e.g. {P2SH} + {WITNESS} must never become {P2SH | WITNESS}).
-      this.cache.set(key, verifiedFlags);
+      this.cache.delete(key);
+      this.cache.set(key, nextFlags);
       return true;
     }
 
-    if (this.cache.size >= this.maxEntries && this.ring.length > 0) {
-      const oldestKey = this.ring[this.ringHead]!;
-      this.cache.delete(oldestKey);
-      this.ring[this.ringHead] = key;
-      this.ringHead = (this.ringHead + 1) % this.ring.length;
-    } else {
-      this.ring.push(key);
+    if (this.cache.size >= this.maxEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) {
+        this.cache.delete(oldest);
+      }
     }
 
     this.cache.set(key, verifiedFlags);
@@ -187,8 +189,6 @@ export class ScriptExecutionCache {
 
   clear(): void {
     this.cache.clear();
-    this.ring = [];
-    this.ringHead = 0;
   }
 
   get size(): number {

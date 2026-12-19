@@ -619,6 +619,9 @@ export async function coreConnectBlockChecks(
   try {
 
     for (let txIndex = 0; txIndex < block.transactions.length; txIndex++) {
+      if (txIndex > 0 && (txIndex & 511) === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
       const tx = block.transactions[txIndex];
       const txid = getTxId(tx);
       const txidHex = txid.toString("hex");

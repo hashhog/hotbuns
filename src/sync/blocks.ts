@@ -2256,7 +2256,11 @@ export class BlockSync {
     const hashHex = blockHash.toString("hex");
     const peerKey = `${peer.host}:${peer.port}`;
 
-    if (this.state.downloadedBlocks.has(hashHex)) {
+    if (
+      this.state.downloadedBlocks.has(hashHex) ||
+      this.reconstructingCompactBlocks.has(hashHex) ||
+      this.compactBlockManager.hasAnyPendingBlockTxn(hashHex)
+    ) {
       return;
     }
 
@@ -2329,8 +2333,6 @@ export class BlockSync {
         const segwitActive = headerEntry.height >= this.params.segwitHeight;
         const reconstructed = partial.getBlock(segwitActive);
         if (reconstructed) {
-          // Release guard before handing off to handleBlock -> processOrderedBlocks.
-          this.reconstructingCompactBlocks.delete(hashHex);
           await this.handleBlock(peer, reconstructed);
           return;
         }
