@@ -1692,6 +1692,9 @@ export class Mempool {
   /** Lazy min-heap of cluster tail-chunk feerates for O(log N) eviction picks. */
   private tailChunkHeap: Array<{ feeRate: number; clusterId: string; cluster: Cluster }>;
 
+  /** Whether cluster union-find has un-repaired removals/insertions and must be rebuilt. */
+  private clustersDirty: boolean;
+
   /** Whether cluster cache needs to be rebuilt. */
   private clusterCacheDirty: boolean;
   /**
@@ -1782,6 +1785,7 @@ export class Mempool {
     this.clusters = new UnionFind();
     this.clusterCache = new Map();
     this.tailChunkHeap = [];
+    this.clustersDirty = false;
     this.clusterCacheDirty = false;
     this.notificationEmitter = notificationEmitter;
     this.mempoolSequence = 0n;
@@ -3250,7 +3254,8 @@ export class Mempool {
     this.currentSize -= entry.vsize;
     this.trackEntryRemoved(entry.tx, entry.vsize);
 
-    // Mark cluster cache as dirty
+    // Mark union-find and cluster cache as dirty
+    this.clustersDirty = true;
     this.clusterCacheDirty = true;
 
     // Emit notification for ZMQ
@@ -3278,7 +3283,8 @@ export class Mempool {
     const removedConfirmed: Array<[string, MempoolEntry]> = [];
     const affectedSeeds = new Set<string>();
     const touchedClusterRoots = new Set<string>();
-    let canUpdateClusterCache = !this.clusterCacheDirty && this.clusterCache.size > 0;
+    const unionFindStaleOnEntry = this.clustersDirty || this.clusterCacheDirty;
+    let canUpdateClusterCache = !unionFindStaleOnEntry && this.clusterCache.size > 0;
 
     // First, collect all confirmed txids and remove them
     for (const tx of block.transactions) {
@@ -3381,14 +3387,20 @@ export class Mempool {
 
     // Incrementally update UnionFind (and clusterCache when clean) only for
     // clusters touched by removed/conflicting transactions, avoiding O(|mempool|)
-    // rebuilds inside ConnectTip.
+    // rebuilds inside ConnectTip when the union-find was clean on entry. When
+    // earlier removals (RBF, expire, removeTransaction, etc.) left the cluster
+    // state dirty/stale before this call, fall back to rebuildClusters() so
+    // untouched clusters are re-derived from the surviving entries.
     if (this.entries.size === 0) {
       this.clusters.clear();
       this.clusterCache.clear();
       this.tailChunkHeap.length = 0;
       this.clusterUsageCorrection = 0;
       this.clusterJoinsSinceRebuild = 0;
+      this.clustersDirty = false;
       this.clusterCacheDirty = false;
+    } else if (unionFindStaleOnEntry) {
+      this.rebuildClusters();
     } else if (touchedClusterRoots.size > 0) {
       const survivingSet = new Set<string>();
       for (const root of touchedClusterRoots) {
@@ -3451,6 +3463,7 @@ export class Mempool {
         }
       }
 
+      this.clustersDirty = false;
       if (canUpdateClusterCache) {
         this.clusterCacheDirty = false;
       }
@@ -3536,6 +3549,8 @@ export class Mempool {
     this.clusters.clear();
     this.clusterCache.clear();
     this.tailChunkHeap.length = 0;
+    this.clusterUsageCorrection = 0;
+    this.clusterJoinsSinceRebuild = 0;
 
     // Create singleton sets for all remaining transactions
     for (const txidHex of this.entries.keys()) {
@@ -3551,6 +3566,7 @@ export class Mempool {
       }
     }
 
+    this.clustersDirty = false;
     this.clusterCacheDirty = true;
   }
 
@@ -4059,6 +4075,7 @@ export class Mempool {
 
       this.recordEntryOrder(txidHex, entry);
       this.entries.set(txidHex, entry);
+      this.clustersDirty = true;
       this.clusterCacheDirty = true;
       this.indexWtxid(txidHex, tx, wtxid);
       this.currentSize += vsize;
@@ -4804,7 +4821,7 @@ export class Mempool {
    * Remove a transaction from the mempool without removing dependents.
    * Used internally by RBF when we're removing all conflicts at once.
    */
-  private removeTransactionInternal(txid: Buffer): void {
+  private removeTransactionInternal(txid: Buffer, callerRepairsCluster: boolean = false): void {
     const txidHex = txid.toString("hex");
     const entry = this.entries.get(txidHex);
 
@@ -4842,6 +4859,11 @@ export class Mempool {
     this.unindexWtxid(txidHex);
     this.currentSize -= entry.vsize;
     this.trackEntryRemoved(entry.tx, entry.vsize);
+
+    if (!callerRepairsCluster) {
+      this.clustersDirty = true;
+      this.clusterCacheDirty = true;
+    }
   }
 
   /**
@@ -5107,7 +5129,7 @@ export class Mempool {
       for (const txidHex of worstChunkTxids) {
         if (this.entries.has(txidHex)) {
           const entry = this.entries.get(txidHex)!;
-          this.removeTransactionInternal(entry.txid);
+          this.removeTransactionInternal(entry.txid, true);
         }
       }
 
@@ -5256,6 +5278,7 @@ export class Mempool {
     this.clusters.clear();
     this.clusterCache.clear();
     this.tailChunkHeap.length = 0;
+    this.clustersDirty = false;
     this.clusterCacheDirty = false;
     // Reset rolling fee state.
     this.rollingMinimumFeeRate = 0;

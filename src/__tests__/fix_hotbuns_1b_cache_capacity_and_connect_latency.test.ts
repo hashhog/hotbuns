@@ -21,7 +21,7 @@ import {
   hash160,
   privateKeyToPublicKey,
 } from "../crypto/primitives.js";
-import { Mempool, type MempoolEntry } from "../mempool/mempool.js";
+import { MAX_CLUSTER_COUNT, Mempool, type MempoolEntry } from "../mempool/mempool.js";
 import {
   computeShortTxId,
   computeShortTxIdValue,
@@ -680,6 +680,280 @@ describe("Test 2: Mempool.removeForBlock latency (<150ms on 50k+ txs) & exactnes
 
     expect(internal.entries.has(s1.txidHex)).toBe(false);
     expect(internal.entries.has(s2.txidHex)).toBe(true);
+  });
+
+  test("removeForBlock after a removal that left the union-find stale (dirty)", async () => {
+    type InternalMempool = {
+      entries: Map<string, MempoolEntry>;
+      recalculateAllStats(): void;
+      rebuildClusters(): void;
+      rebuildClusterCache(): void;
+      removeTransactionInternal(txid: Buffer): void;
+      clusterCacheDirty: boolean;
+    };
+
+    const assertMatchesFreshRebuild = (mp: Mempool, survivingIds: string[]) => {
+      const mpInternal = mp as unknown as InternalMempool;
+      const before = new Map<
+        string,
+        { clusterSize: number; members: string[]; score: number }
+      >();
+      for (const id of survivingIds) {
+        const cl = mp.getCluster(id);
+        expect(cl).not.toBeNull();
+        before.set(id, {
+          clusterSize: mp.getClusterSize(id),
+          members: Array.from(cl!.txids).sort(),
+          score: mp.getMiningScore(id),
+        });
+      }
+      const usageBefore = mp.dynamicMemoryUsage();
+
+      mpInternal.rebuildClusters();
+      mpInternal.rebuildClusterCache();
+
+      expect(mp.dynamicMemoryUsage()).toBe(usageBefore);
+      for (const id of survivingIds) {
+        const expected = before.get(id)!;
+        const fresh = mp.getCluster(id);
+        expect(fresh).not.toBeNull();
+        expect(mp.getClusterSize(id)).toBe(expected.clusterSize);
+        expect(Array.from(fresh!.txids).sort()).toEqual(expected.members);
+        expect(mp.getMiningScore(id)).toBeCloseTo(expected.score, 9);
+      }
+    };
+
+    // Variant 1 (Warden repro 1): clean cluster cache, then removeTransactionInternal(C)
+    // where C spends A and B, then removeForBlock of an unrelated tx Y.
+    {
+      const mp1 = new Mempool(utxo, REGTEST, 300_000_000);
+      mp1.setTipHeight(1_000);
+      const internal1 = mp1 as unknown as InternalMempool;
+
+      const aTx = makeSimpleTx(makeIdBuf(1, 0x81), 0, 50_000n, 1);
+      const bTx = makeSimpleTx(makeIdBuf(2, 0x81), 0, 50_000n, 2);
+      const a = injectMempoolEntry(mp1, aTx, 1_000n);
+      const b = injectMempoolEntry(mp1, bTx, 1_200n);
+      const cTx = makeMultiInputTx(
+        [
+          { txid: a.txid, vout: 0 },
+          { txid: b.txid, vout: 0 },
+        ],
+        95_000n,
+        3,
+      );
+      const c = injectMempoolEntry(mp1, cTx, 5_000n, [a.txidHex, b.txidHex]);
+      const yTx = makeSimpleTx(makeIdBuf(3, 0x81), 0, 40_000n, 4);
+      injectMempoolEntry(mp1, yTx, 900n);
+
+      internal1.recalculateAllStats();
+      internal1.rebuildClusters();
+      internal1.rebuildClusterCache();
+      expect(internal1.clusterCacheDirty).toBe(false);
+      expect(mp1.getClusterSize(a.txidHex)).toBe(3);
+      expect(mp1.getClusterId(a.txidHex)).toBe(mp1.getClusterId(b.txidHex));
+
+      internal1.removeTransactionInternal(c.txid);
+      mp1.removeForBlock(makeBlock([makeCoinbase(1_001, 5_000_000_000n), yTx]));
+
+      expect(mp1.getClusterSize(a.txidHex)).toBe(1);
+      expect(mp1.getClusterSize(b.txidHex)).toBe(1);
+      expect(mp1.getClusterId(a.txidHex)).not.toBe(mp1.getClusterId(b.txidHex));
+      assertMatchesFreshRebuild(mp1, [a.txidHex, b.txidHex]);
+    }
+
+    // Variant 2 (Warden repro 2): clean cluster cache, parent X of surviving children X1, X2
+    // removed alone via removeTransactionInternal(X), then removeForBlock of unrelated tx Y.
+    {
+      const mp2 = new Mempool(utxo, REGTEST, 300_000_000);
+      mp2.setTipHeight(1_000);
+      const internal2 = mp2 as unknown as InternalMempool;
+
+      const xTx: Transaction = {
+        version: 2,
+        inputs: [
+          {
+            prevOut: { txid: makeIdBuf(1, 0x82), vout: 0 },
+            scriptSig: Buffer.alloc(0),
+            sequence: 0xfffffffd,
+            witness: [],
+          },
+        ],
+        outputs: [
+          { value: 45_000n, scriptPubKey: OP_TRUE_SPK },
+          { value: 45_000n, scriptPubKey: OP_TRUE_SPK },
+        ],
+        lockTime: 10,
+      };
+      const x = injectMempoolEntry(mp2, xTx, 2_000n);
+      const x1Tx = makeSimpleTx(x.txid, 0, 44_000n, 11);
+      const x1 = injectMempoolEntry(mp2, x1Tx, 1_000n, [x.txidHex]);
+      const x2Tx = makeSimpleTx(x.txid, 1, 43_500n, 12);
+      const x2 = injectMempoolEntry(mp2, x2Tx, 1_500n, [x.txidHex]);
+      const yTx = makeSimpleTx(makeIdBuf(2, 0x82), 0, 30_000n, 13);
+      injectMempoolEntry(mp2, yTx, 800n);
+
+      internal2.recalculateAllStats();
+      internal2.rebuildClusters();
+      internal2.rebuildClusterCache();
+      expect(internal2.clusterCacheDirty).toBe(false);
+      expect(mp2.getClusterSize(x1.txidHex)).toBe(3);
+
+      internal2.removeTransactionInternal(x.txid);
+      mp2.removeForBlock(makeBlock([makeCoinbase(1_001, 5_000_000_000n), yTx]));
+
+      expect(mp2.getClusterSize(x1.txidHex)).toBe(1);
+      expect(mp2.getClusterSize(x2.txidHex)).toBe(1);
+      expect(mp2.getClusterId(x1.txidHex)).not.toBe(mp2.getClusterId(x2.txidHex));
+      assertMatchesFreshRebuild(mp2, [x1.txidHex, x2.txidHex]);
+    }
+
+    // Variant 3: public removeTransaction(C) -> intermediate getInfo() (which triggers
+    // rebuildClusterCache() and clears clusterCacheDirty) -> coinbase-only removeForBlock.
+    {
+      const mp3 = new Mempool(utxo, REGTEST, 300_000_000);
+      mp3.setTipHeight(1_000);
+      const internal3 = mp3 as unknown as InternalMempool;
+
+      const aTx = makeSimpleTx(makeIdBuf(1, 0x83), 0, 50_000n, 21);
+      const bTx = makeSimpleTx(makeIdBuf(2, 0x83), 0, 50_000n, 22);
+      const a = injectMempoolEntry(mp3, aTx, 1_100n);
+      const b = injectMempoolEntry(mp3, bTx, 1_300n);
+      const cTx = makeMultiInputTx(
+        [
+          { txid: a.txid, vout: 0 },
+          { txid: b.txid, vout: 0 },
+        ],
+        96_000n,
+        23,
+      );
+      const c = injectMempoolEntry(mp3, cTx, 4_000n, [a.txidHex, b.txidHex]);
+
+      internal3.recalculateAllStats();
+      internal3.rebuildClusters();
+      internal3.rebuildClusterCache();
+
+      mp3.removeTransaction(c.txid, true);
+      expect(internal3.clusterCacheDirty).toBe(true);
+      // Calling getInfo() invokes dynamicMemoryUsage() -> rebuildClusterCache().
+      expect(mp3.getInfo().size).toBe(2);
+      mp3.removeForBlock(makeBlock([makeCoinbase(1_001, 5_000_000_000n)]));
+
+      expect(mp3.getClusterSize(a.txidHex)).toBe(1);
+      expect(mp3.getClusterSize(b.txidHex)).toBe(1);
+      expect(mp3.getClusterId(a.txidHex)).not.toBe(mp3.getClusterId(b.txidHex));
+      assertMatchesFreshRebuild(mp3, [a.txidHex, b.txidHex]);
+    }
+
+    // Variant 4: end-to-end public addTransaction RBF eviction + removeForBlock(Y) +
+    // checkClusterSizeLimit policy parity (surviving unbridged parent A is NOT falsely
+    // rejected as too-large-cluster by B's 62-tx cluster).
+    {
+      const P2A_SPK = Buffer.from([0x51, 0x02, 0x4e, 0x73]);
+      const utxoRbf = new UTXOManager(db);
+      const mpRbf = new Mempool(utxoRbf, REGTEST, 300_000_000);
+      mpRbf.setTipHeight(1_000);
+
+      const addConfirmedP2A = (slot: number, amount = 10_000_000n): Buffer => {
+        const prevTxid = makeIdBuf(slot, 0x84);
+        utxoRbf.getCoinsViewCache().addCoin(
+          { txid: prevTxid, vout: 0 },
+          { txOut: { value: amount, scriptPubKey: P2A_SPK }, height: 100, isCoinbase: false },
+          false,
+        );
+        return prevTxid;
+      };
+      const makeStdP2ATx = (
+        prevOuts: Array<{ txid: Buffer; vout: number }>,
+        outValue: bigint,
+        tag: number,
+      ): Transaction => ({
+        version: 2,
+        inputs: prevOuts.map((prevOut) => ({
+          prevOut,
+          scriptSig: Buffer.alloc(0),
+          sequence: 0xfffffffd,
+          witness: [],
+        })),
+        outputs: [
+          { value: outValue, scriptPubKey: P2A_SPK },
+          {
+            value: 0n,
+            scriptPubKey: Buffer.from([0x6a, 0x04, tag & 0xff, (tag >> 8) & 0xff, 0, 0]),
+          },
+        ],
+        lockTime: 0,
+      });
+
+      const fundA = addConfirmedP2A(1);
+      const fundB0 = addConfirmedP2A(2);
+      const fundY = addConfirmedP2A(3);
+
+      const aTx = makeStdP2ATx([{ txid: fundA, vout: 0 }], 9_999_000n, 1);
+      expect((await mpRbf.addTransaction(aTx)).accepted).toBe(true);
+      const aId = getTxId(aTx);
+      const aIdHex = aId.toString("hex");
+
+      // Build a (MAX_CLUSTER_COUNT - 3) = 61-tx chain B_0 -> ... -> B_60.
+      const chainLen = MAX_CLUSTER_COUNT - 3;
+      let prevB = fundB0;
+      let valB = 10_000_000n;
+      let b0IdHex = "";
+      for (let i = 0; i < chainLen; i++) {
+        valB -= 1_000n;
+        const bTx = makeStdP2ATx([{ txid: prevB, vout: 0 }], valB, 100 + i);
+        expect((await mpRbf.addTransaction(bTx)).accepted).toBe(true);
+        prevB = getTxId(bTx);
+        if (i === 0) b0IdHex = prevB.toString("hex");
+      }
+
+      const yTx = makeStdP2ATx([{ txid: fundY, vout: 0 }], 9_999_000n, 500);
+      expect((await mpRbf.addTransaction(yTx)).accepted).toBe(true);
+
+      // Bridge A and B_60 with C -> merged cluster size = 1 + 61 + 1 = 63 (<= 64).
+      const cTx = makeStdP2ATx(
+        [
+          { txid: aId, vout: 0 },
+          { txid: prevB, vout: 0 },
+        ],
+        9_999_000n + valB - 2_000n,
+        600,
+      );
+      expect((await mpRbf.addTransaction(cTx)).accepted).toBe(true);
+      const cIdHex = getTxId(cTx).toString("hex");
+      expect(mpRbf.getCluster(aIdHex)).not.toBeNull();
+      expect(mpRbf.getClusterSize(aIdHex)).toBe(MAX_CLUSTER_COUNT - 1);
+
+      // Replace C via RBF with C' spending ONLY B_60 (detaching A!).
+      const cPrimeTx = makeStdP2ATx([{ txid: prevB, vout: 0 }], valB - 25_000n, 601);
+      const rbfRes = await mpRbf.addTransaction(cPrimeTx);
+      expect(rbfRes.accepted).toBe(true);
+      expect(rbfRes.replaced).toEqual([cIdHex]);
+
+      // Confirm unrelated Y via removeForBlock.
+      mpRbf.removeForBlock(makeBlock([makeCoinbase(1_001, 5_000_000_000n), yTx]));
+
+      expect(mpRbf.getClusterSize(aIdHex)).toBe(1);
+      expect(mpRbf.getClusterSize(b0IdHex)).toBe(chainLen + 1);
+      expect(mpRbf.getClusterId(aIdHex)).not.toBe(mpRbf.getClusterId(b0IdHex));
+
+      // Policy gate proof: adding 3 descendants onto A must succeed (cluster size = 4 <= 64),
+      // whereas a stale union-find keeping A joined to B's 62-tx cluster rejects at 65 > 64.
+      let prevA = aId;
+      let valA = 9_999_000n;
+      const aSurviving = [aIdHex];
+      for (let i = 0; i < 3; i++) {
+        valA -= 1_000n;
+        const childATx = makeStdP2ATx([{ txid: prevA, vout: 0 }], valA, 700 + i);
+        const childRes = await mpRbf.addTransaction(childATx);
+        expect(childRes.error).toBeUndefined();
+        expect(childRes.accepted).toBe(true);
+        prevA = getTxId(childATx);
+        aSurviving.push(prevA.toString("hex"));
+      }
+      expect(mpRbf.getClusterSize(aIdHex)).toBe(4);
+      assertMatchesFreshRebuild(mpRbf, [...aSurviving, b0IdHex]);
+    }
   });
 
   test("addTransaction always populates MempoolEntry.wtxid Buffer equal to getWTxId(tx)", async () => {
