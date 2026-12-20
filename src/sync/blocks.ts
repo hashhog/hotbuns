@@ -27,7 +27,7 @@ import {
   validateBlock,
   blockMutation,
 } from "../validation/block.js";
-import { isCoinbase, getTxId as getTxIdOf } from "../validation/tx.js";
+import { isCoinbase, getTxId as getTxIdOf, markTxImmutable } from "../validation/tx.js";
 import type { Transaction } from "../validation/tx.js";
 import { BufferReader, BufferWriter } from "../wire/serialization.js";
 import { UTXOManager } from "../chain/utxo.js";
@@ -968,6 +968,41 @@ export class BlockSync {
 
   /** Optional shared ScriptExecutionCache (defaults to mempool's cache when wired). */
   private scriptExecutionCache?: import("../validation/script_execution_cache.js").ScriptExecutionCache;
+
+  /** Optional TxIngressQueue pause/resume controller (cs_main parity during block connect). */
+  private txIngressQueue: { pause(): void; resume(): void } | null = null;
+  /** Reference-counted depth of active block-connect critical sections. */
+  private blockConnectCriticalDepth = 0;
+
+  /**
+   * Wire the relayed-tx ingress queue so {@link BlockSync} pauses `tx`
+   * draining while connecting blocks (Bitcoin Core `cs_main` parity:
+   * `AcceptToMemoryPool` never preempts or races `ConnectTip`).
+   */
+  setTxIngressQueue(q: { pause(): void; resume(): void } | null): void {
+    if (this.blockConnectCriticalDepth > 0 && this.txIngressQueue && this.txIngressQueue !== q) {
+      this.txIngressQueue.resume();
+    }
+    this.txIngressQueue = q;
+    if (this.blockConnectCriticalDepth > 0 && this.txIngressQueue) {
+      this.txIngressQueue.pause();
+    }
+  }
+
+  private beginBlockConnectCriticalSection(): void {
+    this.blockConnectCriticalDepth++;
+    if (this.blockConnectCriticalDepth === 1) {
+      this.txIngressQueue?.pause();
+    }
+  }
+
+  private endBlockConnectCriticalSection(): void {
+    if (this.blockConnectCriticalDepth === 0) return;
+    this.blockConnectCriticalDepth--;
+    if (this.blockConnectCriticalDepth === 0) {
+      this.txIngressQueue?.resume();
+    }
+  }
 
   /**
    * Wire the mempool reference used for refill-on-reorg.  Optional:
@@ -2265,6 +2300,7 @@ export class BlockSync {
     }
 
     this.reconstructingCompactBlocks.add(hashHex);
+    this.beginBlockConnectCriticalSection();
     try {
       let headerEntry = this.headerSync.getHeader(blockHash);
       // Known-invalid block: never fetch or reconstruct again (Core BLOCK_CACHED_INVALID).
@@ -2379,6 +2415,7 @@ export class BlockSync {
         this.fallbackFullBlockFromCompact(peer, blockHash, hashHex, headerEntry.height);
       }
     } finally {
+      this.endBlockConnectCriticalSection();
       this.reconstructingCompactBlocks.delete(hashHex);
     }
   }
@@ -2419,6 +2456,15 @@ export class BlockSync {
    * Process a received block message from a peer.
    */
   async handleBlock(peer: Peer, block: Block): Promise<void> {
+    this.beginBlockConnectCriticalSection();
+    try {
+      await this.handleBlockInner(peer, block);
+    } finally {
+      this.endBlockConnectCriticalSection();
+    }
+  }
+
+  private async handleBlockInner(peer: Peer, block: Block): Promise<void> {
     const blockHash = getBlockHash(block.header);
     const hashHex = blockHash.toString("hex");
     const peerKey = `${peer.host}:${peer.port}`;
@@ -2815,6 +2861,15 @@ export class BlockSync {
   }
 
   private async injectBlockLocked(block: Block): Promise<string | null> {
+    this.beginBlockConnectCriticalSection();
+    try {
+      return await this.injectBlockLockedInner(block);
+    } finally {
+      this.endBlockConnectCriticalSection();
+    }
+  }
+
+  private async injectBlockLockedInner(block: Block): Promise<string | null> {
     const blockHash = getBlockHash(block.header);
     const hashHex = blockHash.toString("hex");
 
@@ -4539,6 +4594,15 @@ export class BlockSync {
   }
 
   private async processOrderedBlocksInner(holdsChainLock = false): Promise<void> {
+    this.beginBlockConnectCriticalSection();
+    try {
+      await this.processOrderedBlocksLoop(holdsChainLock);
+    } finally {
+      this.endBlockConnectCriticalSection();
+    }
+  }
+
+  private async processOrderedBlocksLoop(holdsChainLock = false): Promise<void> {
     // Re-read the live header tip every iteration. `await connectBlock` yields
     // (script-check workers, LevelDB, the 0-ms yield every 64 blocks), so a
     // snapshot taken at entry can be thousands of headers stale by the time
@@ -6246,6 +6310,7 @@ export class BlockSync {
       return false;
     }
     this.connectReorgRestoreTip = null;
+    this.beginBlockConnectCriticalSection();
     try {
       return await this.connectBlockInner(block, height);
     } catch (err) {
@@ -6261,10 +6326,15 @@ export class BlockSync {
         this.reorgAbortRestoredTip = restore;
       }
       throw err;
+    } finally {
+      this.endBlockConnectCriticalSection();
     }
   }
 
   private async connectBlockInner(block: Block, height: number): Promise<boolean> {
+    for (const tx of block.transactions) {
+      markTxImmutable(tx);
+    }
     const blockHash = getBlockHash(block.header);
     const hashHex = blockHash.toString("hex");
 

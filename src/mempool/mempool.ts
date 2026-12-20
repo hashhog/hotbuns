@@ -26,6 +26,7 @@ import {
   validateTxBasic,
   getTxId,
   getWTxId,
+  markTxImmutable,
   getTxWeight,
   getTxVSize,
   isCoinbase,
@@ -1297,10 +1298,13 @@ export class UnionFind {
   /**
    * Find the root of the set containing the given element.
    * Uses path compression for efficiency.
+   *
+   * Singletons are implicit: elements not present in `parent` return
+   * themselves directly without allocating Map entries.
    */
   find(id: string): string {
     if (!this.parent.has(id)) {
-      this.makeSet(id);
+      return id;
     }
     let root = id;
     // Find root
@@ -1319,9 +1323,12 @@ export class UnionFind {
 
   /**
    * Union two sets. Returns the root of the merged set.
-   * Uses union by rank.
+   * Uses union by rank. Materializes implicit singletons on first union.
    */
   union(a: string, b: string): string {
+    if (a === b) return this.find(a);
+    if (!this.parent.has(a)) this.makeSet(a);
+    if (!this.parent.has(b)) this.makeSet(b);
     const rootA = this.find(a);
     const rootB = this.find(b);
 
@@ -1377,10 +1384,12 @@ export class UnionFind {
 
   /**
    * Get the size of the set containing the given element.
+   * Implicit singletons (absent from `parent`) have size 1.
    */
   getSize(id: string): number {
+    if (!this.parent.has(id)) return 1;
     const root = this.find(id);
-    return this.size.get(root) ?? 0;
+    return this.size.get(root) ?? 1;
   }
 
   /**
@@ -3124,6 +3133,7 @@ export class Mempool {
     };
 
     // Add to mempool
+    markTxImmutable(tx);
     this.recordEntryOrder(txidHex, entry);
     this.entries.set(txidHex, entry);
     this.indexWtxid(txidHex, tx, wtxid);
@@ -3436,10 +3446,8 @@ export class Mempool {
 
       if (survivingSet.size > 0) {
         for (const id of survivingSet) {
-          this.clusters.makeSet(id);
-        }
-        for (const id of survivingSet) {
           const entry = this.entries.get(id)!;
+          if (entry.dependsOn.size === 0) continue;
           for (const parentTxidHex of entry.dependsOn) {
             if (this.entries.has(parentTxidHex)) {
               this.clusters.union(id, parentTxidHex);
@@ -3543,7 +3551,10 @@ export class Mempool {
 
   /**
    * Rebuild the cluster union-find structure from scratch.
-   * Called after bulk operations like removeForBlock.
+   * Called after bulk operations like removeForBlock when union-find was
+   * stale on entry. Runs in O(|entries| + |non_singletons|) with zero Map
+   * allocations for singletons because UnionFind treats absent keys as
+   * implicit size-1 sets.
    */
   private rebuildClusters(): void {
     this.clusters.clear();
@@ -3552,13 +3563,9 @@ export class Mempool {
     this.clusterUsageCorrection = 0;
     this.clusterJoinsSinceRebuild = 0;
 
-    // Create singleton sets for all remaining transactions
-    for (const txidHex of this.entries.keys()) {
-      this.clusters.makeSet(txidHex);
-    }
-
-    // Union based on dependencies
+    // Union only transactions with in-mempool dependencies; singletons stay implicit.
     for (const [txidHex, entry] of this.entries) {
+      if (entry.dependsOn.size === 0) continue;
       for (const parentTxidHex of entry.dependsOn) {
         if (this.entries.has(parentTxidHex)) {
           this.clusters.union(txidHex, parentTxidHex);
@@ -4073,6 +4080,7 @@ export class Mempool {
         sigOpCost: 0,
       };
 
+      markTxImmutable(tx);
       this.recordEntryOrder(txidHex, entry);
       this.entries.set(txidHex, entry);
       this.clustersDirty = true;
@@ -5149,13 +5157,11 @@ export class Mempool {
 
       if (remaining.length > 0) {
         // Re-partition surviving members (evicting a shared child can split
-        // a cluster into multiple connected components).
+        // a cluster into multiple connected components). Singletons stay implicit.
         const remSet = new Set(remaining);
         for (const id of remaining) {
-          this.clusters.makeSet(id);
-        }
-        for (const id of remaining) {
           const entry = this.entries.get(id)!;
+          if (entry.dependsOn.size === 0) continue;
           for (const parentTxidHex of entry.dependsOn) {
             if (remSet.has(parentTxidHex)) {
               this.clusters.union(id, parentTxidHex);
@@ -5499,7 +5505,6 @@ export class Mempool {
     }
 
     if (this.clusterCacheDirty || !this.entries.has(txidHex)) {
-      this.clusters.makeSet(txidHex);
       for (const parentTxidHex of inPoolParents) {
         this.clusters.union(txidHex, parentTxidHex);
       }
@@ -5509,8 +5514,7 @@ export class Mempool {
     }
 
     if (inPoolParents.length === 0) {
-      // Common singleton case: O(log N) heap insert, zero full rebuild.
-      this.clusters.makeSet(txidHex);
+      // Common singleton case: O(log N) heap insert, zero UnionFind allocation.
       this.buildCachedCluster(txidHex, new Set([txidHex]), true);
       return;
     }
@@ -5531,7 +5535,6 @@ export class Mempool {
       }
     }
 
-    this.clusters.makeSet(txidHex);
     for (const parentTxidHex of inPoolParents) {
       this.clusters.union(txidHex, parentTxidHex);
     }

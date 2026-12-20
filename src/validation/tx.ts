@@ -466,23 +466,61 @@ export function decodeTxWitnessAware(
   throw new Error("TX decode failed");
 }
 
+const immutableTxs = new WeakSet<Transaction>();
+const txidCache = new WeakMap<Transaction, Buffer>();
+const wtxidCache = new WeakMap<Transaction, Buffer>();
+
+/**
+ * Mark a Transaction object as immutable (wire-deserialized block/P2P txs or
+ * committed mempool entries) so {@link getTxId} and {@link getWTxId} can
+ * safely memoize their 32-byte digests in WeakMaps without risking stale
+ * caches on mutable builder/test transactions.
+ */
+export function markTxImmutable(tx: Transaction): void {
+  immutableTxs.add(tx);
+}
+
+/** True when `tx` has been marked immutable for txid/wtxid memoization. */
+export function isTxImmutable(tx: Transaction): boolean {
+  return immutableTxs.has(tx);
+}
+
 /**
  * Compute the transaction ID (hash of non-witness serialization, reversed).
  * The txid is stored in little-endian (internal) format.
+ *
+ * Always returns a fresh 32-byte Buffer so callers mutating the result
+ * (e.g. `.reverse()` in place) can never corrupt memoized digests.
  */
 export function getTxId(tx: Transaction): Buffer {
-  if (tx._cachedTxId) return tx._cachedTxId;
+  if (immutableTxs.has(tx)) {
+    const cached = txidCache.get(tx);
+    if (cached) return Buffer.from(cached);
+    const txid = hash256(serializeTx(tx, false));
+    txidCache.set(tx, txid);
+    return Buffer.from(txid);
+  }
   const serialized = serializeTx(tx, false);
-  const txid = hash256(serialized);
-  tx._cachedTxId = txid;
-  return txid;
+  return hash256(serialized);
 }
 
 /**
  * Compute the witness transaction ID (hash of witness serialization).
  * For non-witness transactions, this equals the regular txid.
+ *
+ * Always returns a fresh 32-byte Buffer so callers mutating the result
+ * in place can never corrupt memoized digests.
  */
 export function getWTxId(tx: Transaction): Buffer {
+  if (immutableTxs.has(tx)) {
+    const cached = wtxidCache.get(tx);
+    if (cached) return Buffer.from(cached);
+    const wtxid = hasWitness(tx)
+      ? hash256(serializeTx(tx, true))
+      : getTxId(tx);
+    wtxidCache.set(tx, Buffer.from(wtxid));
+    return Buffer.from(wtxid);
+  }
   if (!hasWitness(tx)) {
     return getTxId(tx);
   }

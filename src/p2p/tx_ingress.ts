@@ -53,6 +53,8 @@ export interface TxIngressOptions<P, M> {
   onPeerPause?: (peer: P) => void;
   /** A paused peer's queued bytes fell back under `maxPeerBytes`. */
   onPeerResume?: (peer: P) => void;
+  /** Optional external pause predicate checked alongside pause()/resume(). */
+  isPausedPredicate?: () => boolean;
 }
 
 export const TX_INGRESS_DEFAULT_YIELD_MS = 10;
@@ -72,11 +74,13 @@ export class TxIngressQueue<P, M> {
   private readonly maxPeerBytes: number;
   private readonly onPeerPause?: (peer: P) => void;
   private readonly onPeerResume?: (peer: P) => void;
+  private readonly isPausedPredicate?: () => boolean;
   /** Queued bytes per peer (only peers with something queued). */
   private readonly peerBytes = new Map<P, number>();
   /** Peers we have asked to pause. */
   private readonly pausedPeers = new Set<P>();
   private draining = false;
+  private paused = false;
   private stopped = false;
   private queued = 0;
   /** Counters for logs/metrics/tests. */
@@ -90,6 +94,7 @@ export class TxIngressQueue<P, M> {
     this.maxPeerBytes = opts.maxPeerBytes ?? TX_INGRESS_MAX_PEER_BYTES;
     this.onPeerPause = opts.onPeerPause;
     this.onPeerResume = opts.onPeerResume;
+    this.isPausedPredicate = opts.isPausedPredicate;
   }
 
   /** Bytes queued for `peer` (not counting the one being validated). */
@@ -131,6 +136,36 @@ export class TxIngressQueue<P, M> {
     return this.draining;
   }
 
+  /**
+   * True while draining is paused (explicitly via {@link pause} or via
+   * `isPausedPredicate`). Enqueueing and per-peer backpressure stay active.
+   */
+  isPaused(): boolean {
+    return this.paused || (this.isPausedPredicate?.() ?? false);
+  }
+
+  /**
+   * Pause draining new transactions (e.g. while BlockSync holds cs_main
+   * connecting a block). Incoming transactions continue queueing with normal
+   * per-peer byte backpressure and zero drops.
+   */
+  pause(): void {
+    this.paused = true;
+  }
+
+  /**
+   * Resume draining after {@link pause} or after `isPausedPredicate` clears.
+   * If transactions accumulated while paused, schedules a fresh drain pass on
+   * the next immediate tick. Safe to call idempotently.
+   */
+  resume(): void {
+    this.paused = false;
+    if (this.queued > 0 && !this.stopped && !this.draining && !this.isPaused()) {
+      this.draining = true;
+      setImmediate(() => void this.drain());
+    }
+  }
+
   /** Queue a transaction; returns false only after stop(). */
   enqueue(peer: P, msg: M): boolean {
     if (this.stopped) return false;
@@ -150,7 +185,7 @@ export class TxIngressQueue<P, M> {
       this.notify(this.onPeerPause, peer);
     }
     if (this.queued > this.stats.maxQueued) this.stats.maxQueued = this.queued;
-    if (!this.draining) {
+    if (!this.draining && !this.isPaused()) {
       this.draining = true;
       // Start on a fresh macrotask: the socket callback that delivered this
       // message returns first, exactly as it did before the queue existed.
@@ -168,7 +203,11 @@ export class TxIngressQueue<P, M> {
     this.pausedPeers.clear();
   }
 
-  /** Resolves once the queue is empty and no drain is running (tests). */
+  /**
+   * Resolves once no drain is running (tests). When paused, resolves as soon
+   * as any in-flight transaction finishes without waiting for queued items to
+   * drain while paused.
+   */
   async idle(): Promise<void> {
     while (this.draining) await yieldToEventLoop();
   }
@@ -195,12 +234,12 @@ export class TxIngressQueue<P, M> {
   private async drain(): Promise<void> {
     try {
       let sliceStart = performance.now();
-      while (this.queued > 0 && !this.stopped) {
+      while (this.queued > 0 && !this.stopped && !this.isPaused()) {
         // One pass = at most one transaction from each peer, in round-robin
         // order (Map iteration order; a peer that empties is removed and
         // re-appended at the back when it sends again).
         for (const [peer, q] of this.queues) {
-          if (this.stopped) return;
+          if (this.stopped || this.isPaused()) break;
           const msg = q.shift();
           if (q.length === 0) this.queues.delete(peer);
           if (msg === undefined) continue;
@@ -212,12 +251,14 @@ export class TxIngressQueue<P, M> {
             this.onError?.(err);
           }
           this.stats.processed++;
+          if (this.stopped || this.isPaused()) break;
           if (performance.now() - sliceStart >= this.yieldEveryMs) {
             this.stats.yields++;
             await yieldToEventLoop();
             sliceStart = performance.now();
           }
         }
+        if (this.stopped || this.isPaused()) break;
         // End of a pass: let I/O and RPC in before the next one.
         this.stats.yields++;
         await yieldToEventLoop();
@@ -226,8 +267,8 @@ export class TxIngressQueue<P, M> {
     } finally {
       this.draining = false;
       // A message enqueued while we were finishing up (after the last check)
-      // must not be stranded.
-      if (this.queued > 0 && !this.stopped) {
+      // must not be stranded — unless stopped or paused (resume() restarts).
+      if (this.queued > 0 && !this.stopped && !this.isPaused()) {
         this.draining = true;
         setImmediate(() => void this.drain());
       }
