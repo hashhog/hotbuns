@@ -26,6 +26,7 @@ import {
   Transaction,
   deserializeTx,
   deserializeTxSteps,
+  markTxImmutable,
   runParseSteps,
   type ParseSteps,
   PARSE_STEP_BYTES,
@@ -1301,6 +1302,7 @@ function* deserializeCmpctBlockPayloadSteps(reader: BufferReader): ParseSteps<Cm
     const diff = reader.readVarInt();
     const index = lastIndex + diff + 1;
     const tx = yield* deserializeTxSteps(reader);
+    markTxImmutable(tx);
     prefilledTxns.push({ index, tx });
     lastIndex = index;
     if (reader.position >= nextYieldAt) {
@@ -1339,7 +1341,9 @@ function* deserializeBlockTxnPayloadSteps(reader: BufferReader): ParseSteps<Bloc
   const transactions: Transaction[] = [];
   let nextYieldAt = reader.position + PARSE_STEP_BYTES;
   for (let i = 0; i < count; i++) {
-    transactions.push(yield* deserializeTxSteps(reader));
+    const tx = yield* deserializeTxSteps(reader);
+    markTxImmutable(tx);
+    transactions.push(tx);
     if (reader.position >= nextYieldAt) {
       nextYieldAt = reader.position + PARSE_STEP_BYTES;
       yield;
@@ -1384,7 +1388,9 @@ function deserializePkgTxnsPayload(reader: BufferReader): PkgTxnsPayload {
   const transactions: Transaction[] = [];
 
   for (let i = 0; i < count; i++) {
-    transactions.push(deserializeTx(reader));
+    const tx = deserializeTx(reader);
+    markTxImmutable(tx);
+    transactions.push(tx);
   }
 
   return { packageHash, transactions };
@@ -1803,11 +1809,14 @@ export function deserializeMessage(header: MessageHeader, payload: Buffer): Netw
       return { type: "headers", payload: deserializeHeadersPayload(reader) };
     case "block":
       return { type: "block", payload: { block: deserializeBlock(reader) } };
-    case "tx":
+    case "tx": {
       if (payload.length > MAX_TX_MESSAGE_PAYLOAD) {
         throw new OversizedTxMessageError(payload.length);
       }
-      return { type: "tx", payload: { tx: deserializeTx(reader) } };
+      const tx = deserializeTx(reader);
+      markTxImmutable(tx);
+      return { type: "tx", payload: { tx } };
+    }
     case "addr":
       return { type: "addr", payload: deserializeAddrPayload(reader) };
     case "addrv2":

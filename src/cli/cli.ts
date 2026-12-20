@@ -2749,6 +2749,7 @@ async function startNode(config: NodeConfig): Promise<void> {
     onPeerResume: (peer) => peer.releaseIngress(TX_INGRESS_HOLD),
   });
   nodeTxIngress = txIngress;
+  blockSync.setTxIngressQueue(txIngress);
   peerManager.onMessage("__disconnect__", (peer) => {
     txIngress.drop(peer);
   });

@@ -39,6 +39,7 @@ import { BufferWriter, BufferReader } from "../wire/serialization.js";
 import {
   serializeTx,
   deserializeTx,
+  markTxImmutable,
   getTxId,
   type Transaction,
 } from "../validation/tx.js";
@@ -267,6 +268,7 @@ export function decodeMempoolDump(buf: Buffer): {
   const entries: Array<{ tx: Transaction; time: bigint; feeDelta: bigint }> = [];
   for (let i = 0; i < txCount; i++) {
     const tx = deserializeTx(reader);
+    markTxImmutable(tx);
     const time = reader.readUInt64LE();
     const feeDelta = u64ToI64(reader.readUInt64LE());
     entries.push({ tx, time, feeDelta });

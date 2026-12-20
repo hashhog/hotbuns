@@ -1661,9 +1661,12 @@ export class UTXOManager implements UTXOSet {
   }
 
   /**
-   * Pre-load multiple UTXOs in batch (parallel LevelDB reads).
+   * Pre-load multiple UTXOs in bounded chunks of parallel LevelDB reads,
+   * yielding to the macrotask queue between chunks so cold blocks with 10,000+
+   * uncached inputs do not flood libuv's threadpool or starve HTTP RPC.
    */
   async preloadUTXOs(outpoints: OutPoint[]): Promise<number> {
+    const PRELOAD_CHUNK_SIZE = 512;
     // Filter out outpoints already in cache to avoid unnecessary DB reads
     const toLoad: OutPoint[] = [];
     let loaded = 0;
@@ -1676,12 +1679,19 @@ export class UTXOManager implements UTXOSet {
     }
     if (toLoad.length === 0) return loaded;
 
-    // Fire all DB reads in parallel
-    const results = await Promise.all(
-      toLoad.map((op) => this.cache.getCoin(op))
-    );
-    for (const coin of results) {
-      if (coin) loaded++;
+    for (let i = 0; i < toLoad.length; i += PRELOAD_CHUNK_SIZE) {
+      const end = Math.min(i + PRELOAD_CHUNK_SIZE, toLoad.length);
+      const batch: Promise<Coin | null>[] = new Array(end - i);
+      for (let j = i; j < end; j++) {
+        batch[j - i] = this.cache.getCoin(toLoad[j]!);
+      }
+      const results = await Promise.all(batch);
+      for (const coin of results) {
+        if (coin) loaded++;
+      }
+      if (end < toLoad.length) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
     }
     return loaded;
   }

@@ -17,6 +17,7 @@ import {
   serializeTx,
   getTxId,
   getWTxId,
+  markTxImmutable,
   getTxWeight,
   getTxBaseSize,
   getTxTotalSize,
@@ -168,7 +169,9 @@ export function* deserializeBlockSteps(reader: BufferReader): ParseSteps<Block> 
 
   let nextYieldAt = reader.position + PARSE_STEP_BYTES;
   for (let i = 0; i < txCount; i++) {
-    transactions.push(yield* deserializeTxSteps(reader));
+    const tx = yield* deserializeTxSteps(reader);
+    markTxImmutable(tx);
+    transactions.push(tx);
     if (reader.position >= nextYieldAt) {
       nextYieldAt = reader.position + PARSE_STEP_BYTES;
       yield;
