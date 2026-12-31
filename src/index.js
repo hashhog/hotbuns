@@ -64,7 +64,7 @@ var __export = (target, all) => {
 var __esm = (fn, res) => () => (fn && (res = fn(fn = 0)), res);
 var __require = /* @__PURE__ */ createRequire(import.meta.url);
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/level-supports/index.js
+// ./node_modules/level-supports/index.js
 var require_level_supports = __commonJS((exports) => {
   exports.supports = function supports(...manifests) {
     const manifest = manifests.reduce((acc, m) => Object.assign(acc, m), {});
@@ -89,7 +89,7 @@ var require_level_supports = __commonJS((exports) => {
   };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/module-error/index.js
+// ./node_modules/module-error/index.js
 var require_module_error = __commonJS((exports, module) => {
   module.exports = class ModuleError extends Error {
     constructor(message, options) {
@@ -111,7 +111,7 @@ var require_module_error = __commonJS((exports, module) => {
   };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/level-transcoder/lib/text-endec.js
+// ./node_modules/level-transcoder/lib/text-endec.js
 var require_text_endec = __commonJS((exports, module) => {
   var lazy = null;
   module.exports = function() {
@@ -125,7 +125,7 @@ var require_text_endec = __commonJS((exports, module) => {
   };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/level-transcoder/lib/encoding.js
+// ./node_modules/level-transcoder/lib/encoding.js
 var require_encoding = __commonJS((exports) => {
   var ModuleError = require_module_error();
   var formats = new Set(["buffer", "view", "utf8"]);
@@ -182,7 +182,7 @@ var require_encoding = __commonJS((exports) => {
   exports.Encoding = Encoding;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/level-transcoder/lib/formats.js
+// ./node_modules/level-transcoder/lib/formats.js
 var require_formats = __commonJS((exports) => {
   var { Buffer: Buffer2 } = __require("buffer") || {};
   var { Encoding } = require_encoding();
@@ -251,7 +251,7 @@ var require_formats = __commonJS((exports) => {
   exports.UTF8Format = UTF8Format;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/level-transcoder/lib/encodings.js
+// ./node_modules/level-transcoder/lib/encodings.js
 var require_encodings = __commonJS((exports) => {
   var { Buffer: Buffer2 } = __require("buffer") || { Buffer: { isBuffer: () => false } };
   var { textEncoder, textDecoder } = require_text_endec()();
@@ -345,7 +345,7 @@ var require_encodings = __commonJS((exports) => {
   });
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/level-transcoder/index.js
+// ./node_modules/level-transcoder/index.js
 var require_level_transcoder = __commonJS((exports) => {
   var ModuleError = require_module_error();
   var encodings = require_encodings();
@@ -453,7 +453,7 @@ var require_level_transcoder = __commonJS((exports) => {
   var anonymousCount = 0;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/maybe-combine-errors/index.js
+// ./node_modules/maybe-combine-errors/index.js
 var require_maybe_combine_errors = __commonJS((exports, module) => {
   var kErrors = Symbol("kErrors");
   module.exports = function(errors) {
@@ -505,7 +505,7 @@ var require_maybe_combine_errors = __commonJS((exports, module) => {
   }
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/common.js
+// ./node_modules/abstract-level/lib/common.js
 var require_common = __commonJS((exports) => {
   var ModuleError = require_module_error();
   var deprecations = new Set;
@@ -532,7 +532,7 @@ var require_common = __commonJS((exports) => {
   };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/errors.js
+// ./node_modules/abstract-level/lib/errors.js
 var require_errors = __commonJS((exports) => {
   var ModuleError = require_module_error();
 
@@ -550,7 +550,7 @@ var require_errors = __commonJS((exports) => {
   exports.AbortError = AbortError;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/abstract-iterator.js
+// ./node_modules/abstract-level/abstract-iterator.js
 var require_abstract_iterator = __commonJS((exports) => {
   var ModuleError = require_module_error();
   var combineErrors = require_maybe_combine_errors();
@@ -868,7 +868,7 @@ var require_abstract_iterator = __commonJS((exports) => {
   exports.AbstractValueIterator = AbstractValueIterator;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/default-kv-iterator.js
+// ./node_modules/abstract-level/lib/default-kv-iterator.js
 var require_default_kv_iterator = __commonJS((exports) => {
   var { AbstractKeyIterator, AbstractValueIterator } = require_abstract_iterator();
   var kIterator = Symbol("iterator");
@@ -930,7 +930,7 @@ var require_default_kv_iterator = __commonJS((exports) => {
   exports.DefaultValueIterator = DefaultValueIterator;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/deferred-iterator.js
+// ./node_modules/abstract-level/lib/deferred-iterator.js
 var require_deferred_iterator = __commonJS((exports) => {
   var { AbstractIterator, AbstractKeyIterator, AbstractValueIterator } = require_abstract_iterator();
   var ModuleError = require_module_error();
@@ -1027,7 +1027,7 @@ var require_deferred_iterator = __commonJS((exports) => {
   exports.DeferredValueIterator = DeferredValueIterator;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/prefixes.js
+// ./node_modules/abstract-level/lib/prefixes.js
 var require_prefixes = __commonJS((exports) => {
   exports.prefixDescendantKey = function(key, keyFormat, descendant, ancestor) {
     while (descendant !== null && descendant !== ancestor) {
@@ -1047,7 +1047,7 @@ var require_prefixes = __commonJS((exports) => {
   };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/prewrite-batch.js
+// ./node_modules/abstract-level/lib/prewrite-batch.js
 var require_prewrite_batch = __commonJS((exports) => {
   var { prefixDescendantKey, isDescendant } = require_prefixes();
 
@@ -1113,7 +1113,7 @@ var require_prewrite_batch = __commonJS((exports) => {
   exports.PrewriteBatch = PrewriteBatch;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/abstract-chained-batch.js
+// ./node_modules/abstract-level/abstract-chained-batch.js
 var require_abstract_chained_batch = __commonJS((exports) => {
   var combineErrors = require_maybe_combine_errors();
   var ModuleError = require_module_error();
@@ -1392,7 +1392,7 @@ var require_abstract_chained_batch = __commonJS((exports) => {
   exports.AbstractChainedBatch = AbstractChainedBatch;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/default-chained-batch.js
+// ./node_modules/abstract-level/lib/default-chained-batch.js
 var require_default_chained_batch = __commonJS((exports) => {
   var { AbstractChainedBatch } = require_abstract_chained_batch();
 
@@ -1414,7 +1414,7 @@ var require_default_chained_batch = __commonJS((exports) => {
   exports.DefaultChainedBatch = DefaultChainedBatch;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/hooks.js
+// ./node_modules/abstract-level/lib/hooks.js
 var require_hooks = __commonJS((exports) => {
   var { noop } = require_common();
 
@@ -1478,7 +1478,7 @@ var require_hooks = __commonJS((exports) => {
   exports.DatabaseHooks = DatabaseHooks;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/event-monitor.js
+// ./node_modules/abstract-level/lib/event-monitor.js
 var require_event_monitor = __commonJS((exports) => {
   var { deprecate } = require_common();
   exports.EventMonitor = class EventMonitor {
@@ -1503,7 +1503,7 @@ var require_event_monitor = __commonJS((exports) => {
   };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/deferred-queue.js
+// ./node_modules/abstract-level/lib/deferred-queue.js
 var require_deferred_queue = __commonJS((exports) => {
   var { getOptions, emptyOptions } = require_common();
   var { AbortError } = require_errors();
@@ -1572,7 +1572,7 @@ var require_deferred_queue = __commonJS((exports) => {
   exports.DeferredQueue = DeferredQueue;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/range-options.js
+// ./node_modules/abstract-level/lib/range-options.js
 var require_range_options = __commonJS((exports, module) => {
   var hasOwnProperty = Object.prototype.hasOwnProperty;
   var rangeOptions = new Set(["lt", "lte", "gt", "gte"]);
@@ -1595,7 +1595,7 @@ var require_range_options = __commonJS((exports, module) => {
   };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/abstract-sublevel-iterator.js
+// ./node_modules/abstract-level/lib/abstract-sublevel-iterator.js
 var require_abstract_sublevel_iterator = __commonJS((exports) => {
   var { AbstractIterator, AbstractKeyIterator, AbstractValueIterator } = require_abstract_iterator();
 
@@ -1711,7 +1711,7 @@ var require_abstract_sublevel_iterator = __commonJS((exports) => {
   exports.AbstractSublevelValueIterator = AbstractSublevelValueIterator;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/lib/abstract-sublevel.js
+// ./node_modules/abstract-level/lib/abstract-sublevel.js
 var require_abstract_sublevel = __commonJS((exports, module) => {
   var ModuleError = require_module_error();
   var { Buffer: Buffer2 } = __require("buffer") || {};
@@ -1927,7 +1927,7 @@ var require_abstract_sublevel = __commonJS((exports, module) => {
   };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/abstract-level.js
+// ./node_modules/abstract-level/abstract-level.js
 var require_abstract_level = __commonJS((exports) => {
   var { supports } = require_level_supports();
   var { Transcoder } = require_level_transcoder();
@@ -2758,7 +2758,7 @@ var require_abstract_level = __commonJS((exports) => {
   }
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/abstract-snapshot.js
+// ./node_modules/abstract-level/abstract-snapshot.js
 var require_abstract_snapshot = __commonJS((exports) => {
   var ModuleError = require_module_error();
   var { noop } = require_common();
@@ -2821,7 +2821,7 @@ var require_abstract_snapshot = __commonJS((exports) => {
   exports.AbstractSnapshot = AbstractSnapshot;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/abstract-level/index.js
+// ./node_modules/abstract-level/index.js
 var require_abstract_level2 = __commonJS((exports) => {
   exports.AbstractLevel = require_abstract_level().AbstractLevel;
   exports.AbstractSublevel = require_abstract_level().AbstractSublevel;
@@ -2832,7 +2832,7 @@ var require_abstract_level2 = __commonJS((exports) => {
   exports.AbstractSnapshot = require_abstract_snapshot().AbstractSnapshot;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/node-gyp-build/node-gyp-build.js
+// ./node_modules/node-gyp-build/node-gyp-build.js
 var require_node_gyp_build = __commonJS((exports, module) => {
   var fs = __require("fs");
   var path = __require("path");
@@ -3021,7 +3021,7 @@ var require_node_gyp_build = __commonJS((exports, module) => {
   load.compareTuples = compareTuples;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/node-gyp-build/index.js
+// ./node_modules/node-gyp-build/index.js
 var require_node_gyp_build2 = __commonJS((exports, module) => {
   var runtimeRequire = typeof __webpack_require__ === "function" ? __non_webpack_require__ : __require;
   if (typeof runtimeRequire.addon === "function") {
@@ -3031,13 +3031,13 @@ var require_node_gyp_build2 = __commonJS((exports, module) => {
   }
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/classic-level/binding.js
+// ./node_modules/classic-level/binding.js
 var require_binding = __commonJS((exports, module) => {
-  var __dirname = "/home/work/hashhog/hotbuns/node_modules/classic-level";
+  var __dirname = "./node_modules/classic-level";
   module.exports = require_node_gyp_build2()(__dirname);
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/classic-level/chained-batch.js
+// ./node_modules/classic-level/chained-batch.js
 var require_chained_batch = __commonJS((exports) => {
   var { AbstractChainedBatch } = require_abstract_level2();
   var binding = require_binding();
@@ -3065,7 +3065,7 @@ var require_chained_batch = __commonJS((exports) => {
   exports.ChainedBatch = ChainedBatch;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/classic-level/iterator.js
+// ./node_modules/classic-level/iterator.js
 var require_iterator = __commonJS((exports) => {
   var { AbstractIterator } = require_abstract_level2();
   var binding = require_binding();
@@ -3153,7 +3153,7 @@ var require_iterator = __commonJS((exports) => {
   exports.Iterator = Iterator;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/classic-level/index.js
+// ./node_modules/classic-level/index.js
 var AbstractLevel, AbstractSnapshot, ModuleError, fsp, binding, ChainedBatch, Iterator, kContext, kLocation, ClassicLevel, Snapshot, $ClassicLevel, FLAG_FILL_CACHE = 1, FLAG_KEY_AS_BUFFER = 2, FLAG_VALUE_AS_BUFFER = 4, FLAG_SHARED_KEY = 8;
 var init_classic_level = __esm(() => {
   ({ AbstractLevel, AbstractSnapshot } = require_abstract_level2());
@@ -4305,7 +4305,7 @@ var init_database = __esm(() => {
   COINS_DB_MAX_FILE_SIZE_BYTES = 32 * 1024 * 1024;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/hashes/utils.js
+// ./node_modules/@noble/hashes/utils.js
 function isBytes(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
 }
@@ -4456,7 +4456,7 @@ var init_utils = __esm(() => {
   asciis = { _0: 48, _9: 57, A: 65, F: 70, a: 97, f: 102 };
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/hashes/_md.js
+// ./node_modules/@noble/hashes/_md.js
 function Chi(a, b, c) {
   return a & b ^ ~a & c;
 }
@@ -4619,7 +4619,7 @@ var init__md = __esm(() => {
   ]);
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/hashes/_u64.js
+// ./node_modules/@noble/hashes/_u64.js
 function fromBig(n, le = false) {
   if (le)
     return { h: Number(n & U32_MASK64), l: Number(n >> _32n & U32_MASK64) };
@@ -4645,7 +4645,7 @@ var init__u64 = __esm(() => {
   _32n = /* @__PURE__ */ BigInt(32);
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/hashes/sha2.js
+// ./node_modules/@noble/hashes/sha2.js
 var SHA256_K, SHA256_W, SHA2_32B, _SHA256, _SHA224, K512, SHA512_Kh, SHA512_Kl, SHA512_W_H, SHA512_W_L, SHA2_64B, _SHA512, _SHA384, T224_IV, T256_IV, _SHA512_224, _SHA512_256, sha256, sha512;
 var init_sha2 = __esm(() => {
   init__md();
@@ -5108,7 +5108,7 @@ var init_sha2 = __esm(() => {
   sha512 = /* @__PURE__ */ createHasher(() => new _SHA512, /* @__PURE__ */ oidNist(3));
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/hashes/legacy.js
+// ./node_modules/@noble/hashes/legacy.js
 function ripemd_f(group, x, y, z) {
   if (group === 0)
     return x ^ y ^ z;
@@ -5368,7 +5368,7 @@ var init_legacy = __esm(() => {
   ripemd160 = /* @__PURE__ */ createHasher(() => new _RIPEMD160);
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/curves/utils.js
+// ./node_modules/@noble/curves/utils.js
 function abool(value, title = "") {
   if (typeof value !== "boolean") {
     const prefix = title && `"${title}" `;
@@ -5521,7 +5521,7 @@ var init_utils2 = __esm(() => {
   _1n = /* @__PURE__ */ BigInt(1);
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/curves/abstract/modular.js
+// ./node_modules/@noble/curves/abstract/modular.js
 function mod(a, b) {
   const result = a % b;
   return result >= _0n2 ? result : b + result;
@@ -5907,7 +5907,7 @@ var init_modular = __esm(() => {
   ];
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/curves/abstract/curve.js
+// ./node_modules/@noble/curves/abstract/curve.js
 function negateCt(condition, item) {
   const neg = item.negate();
   return condition ? neg : item;
@@ -6119,7 +6119,7 @@ var init_curve = __esm(() => {
   pointWindowSizes = new WeakMap;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/hashes/hmac.js
+// ./node_modules/@noble/hashes/hmac.js
 class _HMAC {
   oHash;
   iHash;
@@ -6193,7 +6193,7 @@ var init_hmac = __esm(() => {
   hmac.create = (hash, key) => new _HMAC(hash, key);
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/curves/abstract/weierstrass.js
+// ./node_modules/@noble/curves/abstract/weierstrass.js
 function _splitEndoScalar(k, basis, n) {
   const [[a1, b1], [a2, b2]] = basis;
   const c1 = divNearest(b2 * k, n);
@@ -7020,7 +7020,7 @@ var init_weierstrass = __esm(() => {
   _4n2 = BigInt(4);
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/curves/secp256k1.js
+// ./node_modules/@noble/curves/secp256k1.js
 function sqrtMod(y) {
   const P = secp256k1_CURVE.p;
   const _3n3 = BigInt(3), _6n = BigInt(6), _11n = BigInt(11), _22n = BigInt(22);
@@ -13136,7 +13136,7 @@ var init_utxo = __esm(() => {
   MAX_OUTPUTS_PER_BLOCK = 4000000 / 8;
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/ciphers/utils.js
+// ./node_modules/@noble/ciphers/utils.js
 function isBytes2(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
 }
@@ -13278,7 +13278,7 @@ var init_utils3 = __esm(() => {
   isLE = /* @__PURE__ */ (() => new Uint8Array(new Uint32Array([287454020]).buffer)[0] === 68)();
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/ciphers/_arx.js
+// ./node_modules/@noble/ciphers/_arx.js
 function rotl2(a, b) {
   return a << b | a >>> 32 - b;
 }
@@ -13388,7 +13388,7 @@ var init__arx = __esm(() => {
   U32_EMPTY = Uint32Array.of();
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/ciphers/_poly1305.js
+// ./node_modules/@noble/ciphers/_poly1305.js
 function u8to16(a, i) {
   return a[i++] & 255 | (a[i++] & 255) << 8;
 }
@@ -13649,7 +13649,7 @@ var init__poly1305 = __esm(() => {
   poly1305 = /* @__PURE__ */ (() => wrapConstructorWithKey((key) => new Poly1305(key)))();
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/ciphers/chacha.js
+// ./node_modules/@noble/ciphers/chacha.js
 function chachaCore(s, k, n, out, cnt, rounds = 20) {
   let y00 = s[0], y01 = s[1], y02 = s[2], y03 = s[3], y04 = k[0], y05 = k[1], y06 = k[2], y07 = k[3], y08 = k[4], y09 = k[5], y10 = k[6], y11 = k[7], y12 = cnt, y13 = n[0], y14 = n[1], y15 = n[2];
   let x00 = y00, x01 = y01, x02 = y02, x03 = y03, x04 = y04, x05 = y05, x06 = y06, x07 = y07, x08 = y08, x09 = y09, x10 = y10, x11 = y11, x12 = y12, x13 = y13, x14 = y14, x15 = y15;
@@ -16418,7 +16418,7 @@ var init_indexes = __esm(() => {
   BIP30_BLOCK_91812 = Buffer.from("00000000000af0aed4792b1acee3d966af36cf5def14935db8de83d6f9306f2f", "hex").reverse();
 });
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/bech32/dist/index.js
+// ./node_modules/bech32/dist/index.js
 var require_dist = __commonJS((exports) => {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.bech32m = exports.bech32 = undefined;
@@ -34892,7 +34892,7 @@ init_messages();
 init_hmac();
 init_sha2();
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/hashes/pbkdf2.js
+// ./node_modules/@noble/hashes/pbkdf2.js
 init_hmac();
 init_utils();
 function pbkdf2Init(hash, _password, _salt, _opts) {
@@ -34939,7 +34939,7 @@ function pbkdf2(hash, password, salt, opts) {
   return pbkdf2Output(PRF, PRFSalt, DK, prfW, u);
 }
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/ciphers/_polyval.js
+// ./node_modules/@noble/ciphers/_polyval.js
 init_utils3();
 var BLOCK_SIZE = 16;
 var ZEROS162 = /* @__PURE__ */ new Uint8Array(16);
@@ -35135,7 +35135,7 @@ function wrapConstructorWithKey2(hashCons) {
 var ghash = wrapConstructorWithKey2((key, expectedLength) => new GHASH(key, expectedLength));
 var polyval = wrapConstructorWithKey2((key, expectedLength) => new Polyval(key, expectedLength));
 
-// ../../../../../home/work/hashhog/hotbuns/node_modules/@noble/ciphers/aes.js
+// ./node_modules/@noble/ciphers/aes.js
 init_utils3();
 var BLOCK_SIZE2 = 16;
 var BLOCK_SIZE32 = 4;
